@@ -438,6 +438,8 @@
       img.removeAttribute("src");
       fileBytes(target).then((bytes) => { img.src = URL.createObjectURL(new Blob([bytes], { type: mime(target) })); });
     });
+    const diagrams = [...into.querySelectorAll("pre > code.language-mermaid")];
+    if (diagrams.length) drawDiagrams(diagrams, into);
   }
 
   async function fileBytes(p) {
@@ -600,6 +602,47 @@
       excalidraw.catch(() => { excalidraw = null; });
     }
     return excalidraw;
+  }
+
+  let mermaidLib = null, diagramId = 0;
+  function loadMermaid() {
+    if (!mermaidLib) {
+      mermaidLib = loadScript("vendor/mermaid.min.js").then(() => {
+        window.mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: "base",
+          themeVariables: { darkMode: true, fontFamily: "system-ui, -apple-system, \"Segoe UI\", sans-serif", background: "#17191c", primaryColor: "#2a2e34", primaryTextColor: "#e8e6e1", primaryBorderColor: "#4f9d74", secondaryColor: "#202328", tertiaryColor: "#202328", lineColor: "#9aa0a8", textColor: "#e8e6e1", edgeLabelBackground: "#17191c", noteBkgColor: "#3a2e14", noteTextColor: "#f0c674", noteBorderColor: "#d08a3a" }
+        });
+        return window.mermaid;
+      });
+      mermaidLib.catch(() => { mermaidLib = null; });
+    }
+    return mermaidLib;
+  }
+
+  async function drawDiagrams(blocks, into) {
+    let M;
+    try { M = await loadMermaid(); } catch (err) { return; }
+    for (const code of blocks) {
+      const pre = code.parentNode;
+      if (!into.contains(pre)) continue;
+      const id = "diagram" + (++diagramId);
+      try {
+        const out = await M.render(id, code.textContent);
+        if (!into.contains(pre)) continue;
+        const box = document.createElement("div");
+        box.className = "diagram";
+        box.innerHTML = out.svg;
+        const svg = $("svg", box);
+        if (svg) svg.style.minWidth = svg.style.maxWidth;
+        pre.replaceWith(box);
+      } catch (err) {
+        const left = document.getElementById("d" + id);
+        if (left) left.remove();
+        if (into.contains(pre)) pre.insertAdjacentHTML("afterend", "<p class=\"error\">This diagram cannot be shown: " + esc(String(err.message || err).split("\n")[0].replace(/:$/, "")) + "</p>");
+      }
+    }
   }
 
   function parseBoard(text, X) {
