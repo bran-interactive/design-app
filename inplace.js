@@ -1,7 +1,47 @@
 (function () {
   let app = null;
   try { app = window.top !== window && window.top.DesignApp; } catch (e) { app = null; }
+  if (app && app.decision) decorate(document);
   if (!app || !app.tagStates.length) return;
+
+  // <span class="dec">DEC-00012</span>: shows the status (read-only), a click opens the row in the app.
+  function decorate(doc) {
+    if (!doc || doc.__decDone || !doc.documentElement) return;
+    doc.__decDone = true;
+    const colors = { "Undecided": "#3a3f46;color:#e8e6e1", "Need Decision": "#6b3410;color:#ffc08a", "Blocked": "#5a1414;color:#f6a5a5", "Review": "#1d3a5c;color:#a9d0fa", "Proposed": "#57490c;color:#f5e08a", "Decided": "#1c4a2e;color:#aee8c0", "Removed": "transparent;color:#8a9098;text-decoration:line-through", "unknown": "transparent;color:#9aa0a8;outline:1px dashed #9aa0a8" };
+    const style = doc.createElement("style");
+    style.textContent = "span.dec{cursor:pointer;border-radius:4px;padding:0 5px;white-space:nowrap;font-weight:600}span.dec::after{content:\" \" attr(data-dec-status);font-weight:400;font-size:.85em}" +
+      Object.keys(colors).map((s) => "span.dec[data-dec-status=\"" + s + "\"]{background:" + colors[s] + "}").join("");
+    (doc.head || doc.documentElement).appendChild(style);
+    const paint = () => {
+      doc.querySelectorAll("span.dec").forEach((el) => {
+        const d = app.decision(el.textContent);
+        const status = d ? d.status : "unknown";
+        if (el.getAttribute("data-dec-status") !== status) el.setAttribute("data-dec-status", status);
+        const title = d ? d.title : "Unknown decision";
+        if (el.title !== title) el.title = title;
+      });
+      doc.querySelectorAll("iframe").forEach((f) => {
+        if (f.__decLoad) return;
+        f.__decLoad = true;
+        const inner = () => { try { if (f.contentDocument) decorate(f.contentDocument); } catch (e) { return; } };
+        f.addEventListener("load", inner);
+        inner();
+      });
+    };
+    let timer = 0;
+    new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(paint, 50); }).observe(doc.documentElement, { childList: true, subtree: true, characterData: true });
+    doc.addEventListener("click", (e) => {
+      const el = e.target.closest && e.target.closest("span.dec");
+      if (!el) return;
+      const d = app.decision(el.textContent);
+      if (!d) return;
+      e.preventDefault();
+      e.stopPropagation();
+      window.top.location.hash = d.href;
+    }, true);
+    paint();
+  }
   const root = new URL("files/", window.top.location.href).href;
   const here = decodeURIComponent(location.href.split(/[?#]/)[0].slice(root.length));
   const folder = here.slice(0, here.lastIndexOf("/") + 1);

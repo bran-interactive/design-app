@@ -15,7 +15,9 @@
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
   const NEW_BOARD = JSON.stringify({ type: "excalidraw", version: 2, source: "design", elements: [], appState: { viewBackgroundColor: "#ffffff", gridSize: null }, files: {} }, null, 2) + "\n";
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, path: null, cleanup: null, pending: [], busy: false };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, focus: null, redraw: null, wantAdd: null };
+  const citeCache = new Map();
+  let FOLDS = null;
   const swReady = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready) : Promise.reject(new Error("This browser has no service worker."));
   swReady.catch(() => {});
 
@@ -32,7 +34,12 @@
     const u = new URL(rel, "https://repo.invalid/" + base);
     return u.origin === "https://repo.invalid" ? decodeURIComponent(u.pathname.slice(1)) : null;
   }
+  function isDecisions(p) { return /^[^/]+\/decisions\.json$/.test(p); }
+  function gameOf(p) { const i = p.indexOf("/"); return i < 0 ? "" : p.slice(0, i); }
+  function capital(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+  function liveFoldersOf(paths) { return paths.filter((p) => kindOf(p) === "live").map(folderOf); }
   function kindOf(p) {
+    if (isDecisions(p)) return "decisions";
     if (name(p) === "index.html" && folderOf(p)) return "live";
     const e = ext(p);
     if (e === "md") return "page";
@@ -108,9 +115,12 @@
     const d = S.drafts[p] || { base: f ? f.sha : null };
     d.text = text;
     delete d.deleted;
+    delete d.ops;
+    delete d.seed;
     S.drafts[p] = d;
     storeDrafts();
     refreshSave();
+    if (isDecisions(p)) refreshDecisions();
   }
 
   function readValues(L) {
@@ -149,10 +159,10 @@
         else delete S.drafts[p];
         continue;
       }
-      if (!f) { list.push({ path: p, kind: "new", base: d.base, before: null, text: d.text }); continue; }
+      if (!f) { list.push({ path: p, kind: "new", base: d.base, before: null, text: d.text, ops: d.ops }); continue; }
       const before = await baseText(p);
       if (before === d.text) { delete S.drafts[p]; continue; }
-      list.push({ path: p, kind: "edited", base: d.base, before, text: d.text });
+      list.push({ path: p, kind: "edited", base: d.base, before, text: d.text, ops: d.ops });
     }
     for (const v of await valueChanges()) {
       if (v.kind === "error") { list.push(v); continue; }
@@ -192,8 +202,10 @@
     const pages = count((x) => x.kind !== "values" && ext(x.path) === "md");
     const boards = count((x) => ext(x.path) === "excalidraw");
     const values = list.filter((x) => x.kind === "values").reduce((a, x) => a + x.names.length, 0);
-    const other = list.length - pages - boards - count((x) => x.kind === "values");
+    const decs = list.filter((x) => x.ops && x.ops.length);
+    const other = list.length - pages - boards - count((x) => x.kind === "values") - decs.length;
     const parts = [];
+    if (decs.length) parts.push(Decisions.describe([].concat(...decs.map((x) => x.ops))));
     if (pages) parts.push(pages + (pages === 1 ? " page" : " pages"));
     if (boards) parts.push(boards + (boards === 1 ? " board" : " boards"));
     if (values) parts.push(values + (values === 1 ? " value" : " values"));
@@ -203,6 +215,7 @@
 
   function statOf(x) {
     if (x.kind === "values") return x.names.length + (x.names.length === 1 ? " value" : " values");
+    if (x.ops && x.ops.length) return Decisions.describe(x.ops);
     const d = Diff.lines(x.before, x.text);
     return "+" + d.add + " -" + d.del;
   }
@@ -211,7 +224,9 @@
     const word = { new: "add", edited: "change", deleted: "delete" };
     const lines = list.map((x) => x.kind === "values"
       ? "- " + x.live.label + " (" + x.path + "): " + x.names.join(", ") + (x.chips ? ", and status chips" : "")
-      : "- " + word[x.kind] + " " + x.path + " (" + statOf(x) + ")");
+      : x.ops && x.ops.length
+        ? "- " + word[x.kind] + " " + x.path + ": " + statOf(x) + x.ops.map((op) => "\n  - " + Decisions.opLabel(op)).join("")
+        : "- " + word[x.kind] + " " + x.path + " (" + statOf(x) + ")");
     return "Save: " + summary(list) + "\n\n" + lines.join("\n") + "\n";
   }
 
@@ -263,6 +278,7 @@
     }
     delete S.drafts[x.path];
     storeDrafts();
+    if (isDecisions(x.path)) await refreshDecisions();
   }
 
   function conflictsOf(list) {
@@ -293,9 +309,15 @@
     S.busy = true;
     refreshSave();
     try {
+      const moved = [];
       for (let attempt = 0; attempt < 3; attempt++) {
         const head = await S.gh.head();
-        if (head.commit !== S.head.commit) await loadTree(head);
+        if (head.commit !== S.head.commit) {
+          const notes = await loadTree(head);
+          if (notes.some((n) => n.dropped.length)) { tellRebase(notes, true); return; }
+          notes.forEach((n) => Object.keys(n.renumbered).forEach((c) => moved.push(c + " is now " + n.renumbered[c])));
+          if (notes.some((n) => n.path === S.path)) reopen();
+        }
         const list = (await changes()).filter((x) => x.kind !== "error");
         if (!list.length) { closeDialog(); toast("Nothing to save."); return; }
         const conflicts = conflictsOf(list);
@@ -312,7 +334,7 @@
           storeDrafts();
           await loadTree(saved);
           closeDialog();
-          toast("Saved " + summary(list) + " (" + saved.commit.slice(0, 7) + ").");
+          toast("Saved " + summary(list) + " (" + saved.commit.slice(0, 7) + ")." + (moved.length ? " Another save took codes first: " + moved.join(", ") + "." : ""));
           reopen();
           return;
         } catch (err) {
@@ -333,30 +355,129 @@
     S.files = await S.gh.tree(head.tree);
     $("#headLink").textContent = C.branch + " @ " + head.commit.slice(0, 7);
     $("#headLink").href = "https://github.com/" + C.repo + "/commit/" + head.commit;
+    const notes = await rebaseDecisions();
+    await refreshDecisions();
     renderFiles();
+    return notes;
+  }
+
+  async function decisionData(p) {
+    try { return Decisions.parse(await currentText(p)); } catch (err) { return null; }
+  }
+
+  async function refreshDecisions() {
+    const games = [];
+    for (const p of allPaths().filter(isDecisions)) games.push({ game: gameOf(p), path: p, data: await decisionData(p) });
+    const index = new Map();
+    games.forEach((g) => { if (g.data) g.data.rows.forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
+    S.dec = { games, index };
+    document.querySelectorAll("#files [data-count]").forEach((el) => {
+      const g = games.find((x) => x.game === el.getAttribute("data-count"));
+      const n = g && g.data ? Decisions.attention(g.data.rows) : 0;
+      el.textContent = n ? String(n) : "";
+    });
+  }
+
+  function decOptions(p) {
+    const other = (c) => { const hit = S.dec.index.get(c); return !!hit && hit.path !== p; };
+    return { exists: other, taken: other };
+  }
+
+  // A decisions draft keeps its changes as ops; when the saved file moved on, re-apply them on the fresh file.
+  async function rebaseDecisions() {
+    const notes = [];
+    for (const p of Object.keys(S.drafts)) {
+      const d = S.drafts[p];
+      const f = S.files.get(p);
+      if (!d.ops || d.deleted || !isDecisions(p) || !f || f.sha === (d.base || null)) continue;
+      if (d.seed !== undefined && d.base) continue;
+      const others = [];
+      for (const q of allPaths().filter((x) => isDecisions(x) && x !== p)) { const data = await decisionData(q); if (data) others.push(data); }
+      const taken = new Set();
+      others.forEach((o) => o.rows.forEach((r) => taken.add(r.code)));
+      const res = Decisions.rebase(await baseText(p), d.ops, { taken: (c) => taken.has(c), exists: (c) => taken.has(c), max: Decisions.maxCode(others) });
+      d.base = f.sha;
+      d.text = res.text;
+      d.ops = res.ops;
+      delete d.seed;
+      notes.push({ path: p, renumbered: res.renumbered, dropped: res.dropped });
+    }
+    if (notes.length) storeDrafts();
+    return notes;
+  }
+
+  function tellRebase(notes, again) {
+    const shown = notes.filter((n) => n.dropped.length || Object.keys(n.renumbered).length);
+    if (!shown.length) return;
+    openDialog("Another save changed the decisions", shown.map((n) => "<p><code>" + esc(n.path) + "</code>: your changes are now on top of the other save.</p>" +
+      (Object.keys(n.renumbered).length ? "<p>New codes: " + Object.keys(n.renumbered).map((c) => esc(c) + " is now " + esc(n.renumbered[c])).join(", ") + ".</p>" : "") +
+      (n.dropped.length ? "<p>Not applied (the rules do not allow it now):</p><ul>" + n.dropped.map((x) => "<li>" + esc(Decisions.opLabel(x.op)) + ": " + esc(x.error) + "</li>").join("") + "</ul>" : "")).join("") +
+      (again ? "<p>Look at the table, then press Save again.</p>" : ""));
+  }
+
+  function folds() {
+    if (!FOLDS) { try { FOLDS = JSON.parse(localStorage.getItem("design.folds." + C.repo) || "{}") || {}; } catch (e) { FOLDS = {}; } }
+    return FOLDS;
+  }
+  function fold(key, summary, inner, open, cls) {
+    const on = key in folds() ? folds()[key] : open;
+    return "<details class=\"fold " + (cls || "") + "\" data-fold=\"" + esc(key) + "\"" + (on ? " open" : "") + "><summary>" + summary + "</summary><div class=\"fold-in\">" + inner + "</div></details>";
+  }
+  function plus(kind, where, label) {
+    return "<button type=\"button\" class=\"plus\" data-new=\"" + kind + "\" data-where=\"" + esc(where) + "\" aria-label=\"" + esc(label) + "\" title=\"" + esc(label) + "\">+</button>";
   }
 
   function renderFiles() {
     const paths = allPaths().filter(visible);
-    const liveFolders = paths.filter((p) => kindOf(p) === "live").map(folderOf);
+    const liveFolders = liveFoldersOf(paths);
     const inLive = (p) => liveFolders.find((f) => p.startsWith(f));
-    const groups = new Map();
-    paths.forEach((p) => {
-      if (inLive(p)) return;
-      const f = folderOf(p);
-      if (!groups.has(f)) groups.set(f, []);
-      groups.get(f).push(p);
-    });
+    const games = paths.filter(isDecisions).map(gameOf);
     const link = (p, label, cls) => "<a href=\"#/" + esc(p) + "\" data-path=\"" + esc(p) + "\" class=\"" + (cls || "") + " k-" + kindOf(p) + "\">" + esc(label) + "</a>";
-    let html = "";
-    [...groups.keys()].sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b))).forEach((f) => {
-      html += "<div class=\"group\"><div class=\"ghead\">" + esc(f ? f.replace(/\/$/, "") : "Home") + "</div>" + groups.get(f).map((p) => link(p, name(p).replace(/\.(md|excalidraw)$/, ""))).join("") + "</div>";
-    });
-    if (liveFolders.length) html += "<div class=\"group\"><div class=\"ghead\">Live docs</div>" + liveFolders.map((f) => {
+    const live = (f, label) => {
       const inner = paths.filter((p) => p.startsWith(f) && p !== f + "index.html");
-      return link(f + "index.html", f.replace(/\/$/, ""), "livedoc") + "<details class=\"inner\"><summary>Files</summary>" + inner.map((p) => link(p, p.slice(f.length))).join("") + "</details>";
-    }).join("") + "</div>";
+      return link(f + "index.html", label, "livedoc") + fold("f:" + f, "Files", inner.map((p) => link(p, p.slice(f.length))).join(""), false, "inner");
+    };
+    const tree = (list, prefix) => {
+      const files = [], dirs = new Map();
+      list.forEach((p) => {
+        const rest = p.slice(prefix.length), i = rest.indexOf("/");
+        if (i < 0) { files.push(p); return; }
+        const d = prefix + rest.slice(0, i + 1);
+        if (!dirs.has(d)) dirs.set(d, []);
+        dirs.get(d).push(p);
+      });
+      let html = files.map((p) => link(p, name(p).replace(/\.(md|excalidraw)$/, ""))).join("");
+      [...dirs.keys()].sort().forEach((d) => {
+        const label = d.slice(prefix.length).replace(/\/$/, "");
+        html += liveFolders.includes(d) ? live(d, label) : fold("t:" + d, "<span class=\"label\">" + esc(label) + "</span>", tree(dirs.get(d), d), true);
+      });
+      return html;
+    };
+    let html = "";
+    if (games.length) {
+      html += fold("games", "<span class=\"label\">Games</span>" + plus("game", "", "New game"), games.map((g) => {
+        const base = g + "/";
+        const boards = [], pages = [], other = [];
+        paths.forEach((p) => {
+          if (!p.startsWith(base) || isDecisions(p) || inLive(p)) return;
+          if (p.startsWith(base + "boards/")) boards.push(p);
+          else if (p.startsWith(base + "pages/") || (ext(p) === "md" && !p.slice(base.length).includes("/"))) pages.push(p);
+          else other.push(p);
+        });
+        const lives = liveFolders.filter((f) => f.startsWith(base));
+        const count = "<span class=\"count\" data-count=\"" + esc(g) + "\"></span>";
+        let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + count + plus("decision", base + "decisions.json", "New decision") + "</div>";
+        inner += fold("b:" + g, "<span class=\"label\">Boards</span>" + plus("board", base + "boards/", "New board"), tree(boards, base + "boards/"), true);
+        inner += fold("p:" + g, "<span class=\"label\">Pages</span>" + plus("page", base + "pages/", "New page"), pages.filter((p) => !p.startsWith(base + "pages/")).map((p) => link(p, name(p).replace(/\.md$/, ""))).join("") + tree(pages.filter((p) => p.startsWith(base + "pages/")), base + "pages/"), true);
+        if (lives.length) inner += fold("w:" + g, "<span class=\"label\">Workbench</span>", lives.map((f) => live(f, f.slice(base.length).replace(/\/$/, ""))).join(""), true);
+        if (other.length) inner += fold("o:" + g, "<span class=\"label\">Files</span>", tree(other, base), false);
+        return fold("g:" + g, "<span class=\"label\">" + esc(capital(g)) + "</span>" + count, inner, true, "game");
+      }).join(""), true, "games");
+    }
+    html += tree(paths.filter((p) => !games.includes(gameOf(p))), "");
     $("#files").innerHTML = html;
+    $("#newPage").parentNode.hidden = games.length > 0;
+    refreshDecisions();
     markCurrent();
     refreshSave();
   }
@@ -389,7 +510,10 @@
 
   function route() {
     const raw = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
-    open(raw || C.home);
+    const m = /^(.+)@(DEC-\d{5})$/.exec(raw);
+    S.focus = m ? m[2] : null;
+    if (m && m[1] === S.path && S.redraw) { focusDecision(S.focus); return; }
+    open((m ? m[1] : raw) || C.home);
   }
 
   function reopen() {
@@ -411,7 +535,8 @@
     main.innerHTML = "<div class=\"empty\">Loading...</div>";
     try {
       const k = kindOf(p);
-      if (k === "live") await viewLive(p, main);
+      if (k === "decisions") await viewDecisions(p, main);
+      else if (k === "live") await viewLive(p, main);
       else if (k === "page") await viewPage(p, main);
       else if (k === "board") await viewBoard(p, main);
       else if (k === "image") await viewImage(p, main);
@@ -438,8 +563,44 @@
       img.removeAttribute("src");
       fileBytes(target).then((bytes) => { img.src = URL.createObjectURL(new Blob([bytes], { type: mime(target) })); });
     });
+    decChips(into);
     const diagrams = [...into.querySelectorAll("pre > code.language-mermaid")];
     if (diagrams.length) drawDiagrams(diagrams, into);
+  }
+
+  function decHref(code) {
+    const hit = S.dec.index.get(code);
+    return hit ? "#/" + hit.path + "@" + code : null;
+  }
+
+  function decChips(into) {
+    const walk = document.createTreeWalker(into, NodeFilter.SHOW_TEXT);
+    const hits = [];
+    while (walk.nextNode()) {
+      const n = walk.currentNode;
+      if (/DEC-\d{5}/.test(n.nodeValue) && !n.parentNode.closest("pre, a")) hits.push(n);
+    }
+    hits.forEach((n) => {
+      const out = document.createDocumentFragment();
+      const text = n.nodeValue;
+      let last = 0;
+      text.replace(/DEC-\d{5}/g, (code, at) => {
+        const hit = S.dec.index.get(code);
+        const chip = document.createElement(hit ? "a" : "span");
+        chip.className = "dec-chip " + (hit ? Decisions.statusClass(hit.row.status) : "unknown");
+        chip.textContent = code + " ";
+        const st = document.createElement("span");
+        st.className = "st";
+        st.textContent = hit ? hit.row.status : "unknown";
+        chip.appendChild(st);
+        if (hit) { chip.href = decHref(code); chip.title = hit.row.title; } else chip.title = "Unknown decision";
+        out.append(text.slice(last, at), chip);
+        last = at + code.length;
+        return code;
+      });
+      out.append(text.slice(last));
+      n.replaceWith(out);
+    });
   }
 
   async function fileBytes(p) {
@@ -499,6 +660,267 @@
     $("img", main).src = url;
     fileTools(p);
     S.cleanup = () => URL.revokeObjectURL(url);
+  }
+
+  function decLink(code) {
+    const href = decHref(code);
+    return href ? "<a class=\"dec-link\" href=\"" + esc(href) + "\">" + code + "</a>" : "<span class=\"dec-unknown\" title=\"Unknown decision\">" + code + "</span>";
+  }
+  function decText(text) { return esc(text).replace(/DEC-\d{5}/g, (c) => decLink(c)); }
+  function splitCodes(s) { return String(s).split(/[\s,;]+/).filter(Boolean); }
+  function field(f, n) { const el = f.elements.namedItem(n); return el ? el.value : null; }
+
+  function reviewLink(v) {
+    if (/^https?:\/\//i.test(v)) return "<a href=\"" + esc(v) + "\" target=\"_blank\" rel=\"noopener\">" + esc(v) + "</a>";
+    const p = v.replace(/^\/+/, "");
+    return exists(p) ? "<a href=\"#/" + esc(p) + "\">" + esc(v) + "</a>" : decText(v);
+  }
+
+  function citeLink(p) {
+    const f = liveFoldersOf(allPaths()).find((x) => p.startsWith(x));
+    return "<a href=\"#/" + esc(f && ext(p) !== "md" ? f + "index.html" : p) + "\">" + esc(p) + "</a>";
+  }
+
+  // Code -> pages (markdown, and HTML/JS of live docs) whose text holds it. Blobs are cached by sha.
+  async function citations() {
+    const all = allPaths();
+    const lives = liveFoldersOf(all);
+    const list = all.filter((p) => visible(p) && !isDecisions(p) && (ext(p) === "md" || (/^(html?|m?js)$/.test(ext(p)) && lives.some((f) => p.startsWith(f)))));
+    const map = new Map();
+    let i = 0;
+    const worker = async () => {
+      while (i < list.length) {
+        const p = list[i++];
+        let codes = [];
+        try {
+          const d = S.drafts[p];
+          if (d && !d.deleted) codes = Decisions.codesIn(d.text);
+          else {
+            const sha = S.files.get(p).sha;
+            if (!citeCache.has(sha)) citeCache.set(sha, Decisions.codesIn(dec.decode(await bytesOf(sha))));
+            codes = citeCache.get(sha);
+          }
+        } catch (err) { codes = []; }
+        codes.forEach((c) => { if (!map.has(c)) map.set(c, []); map.get(c).push(p); });
+      }
+    };
+    await Promise.all([0, 1, 2, 3, 4, 5].map(worker));
+    map.forEach((l) => l.sort());
+    return map;
+  }
+
+  function focusDecision(code) {
+    const tr = code && document.getElementById("dec-" + code);
+    if (!tr) { if (code) toast(code + " is not in this table."); return; }
+    for (let el = tr.parentNode; el; el = el.parentNode) if (el.tagName === "DETAILS") el.open = true;
+    tr.scrollIntoView({ block: "center" });
+    tr.classList.remove("flash");
+    void tr.offsetWidth;
+    tr.classList.add("flash");
+  }
+
+  async function viewDecisions(p, main) {
+    await refreshDecisions();
+    const text = await currentText(p);
+    if (S.path !== p) return;
+    try { Decisions.parse(text); } catch (err) { return viewText(p, main); }
+    const game = gameOf(p);
+    const t = setTools("<button type=\"button\" class=\"ghost\" id=\"addDec\">+ Decision</button><button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>");
+    $("#addDec", t).addEventListener("click", () => addDecision(p));
+    $("#fileHistory", t).addEventListener("click", () => showFileHistory(p));
+    main.innerHTML = "<div class=\"decs\"></div>";
+    const box = $(".decs", main);
+    let data = null, cites = null;
+    const fillCites = () => {
+      if (!cites) return;
+      box.querySelectorAll("[data-cite]").forEach((td) => {
+        const l = cites.get(td.getAttribute("data-cite")) || [];
+        td.innerHTML = l.length ? l.map(citeLink).join("<br>") : "<span class=\"hint\">none</span>";
+      });
+    };
+    const rowHtml = (r) => {
+      const der = Decisions.derived(data, r);
+      const codes = (l) => l.map(decLink).join(", ");
+      const links = [];
+      if (r.replaces.length) links.push("Replaces " + codes(r.replaces));
+      if (r.blockedBy.length) links.push("Blocked by " + codes(r.blockedBy));
+      if (r.review) links.push("Review " + reviewLink(r.review));
+      if (r.reason) links.push("Reason: " + decText(r.reason));
+      if (der.replacedBy.length) links.push("Replaced by " + codes(der.replacedBy));
+      if (der.blocks.length) links.push("Blocks " + codes(der.blocks));
+      if (der.proposed.length) links.push("Replacement proposed: " + codes(der.proposed));
+      const issues = r.issues.map((n) => data.codeRepo
+        ? "<a target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(data.codeRepo) + "/issues/" + encodeURIComponent(n) + "\">#" + esc(n) + "</a>"
+        : "#" + esc(n)).join(" ");
+      const removed = r.status === "Removed";
+      return "<tr id=\"dec-" + esc(r.code) + "\" data-code=\"" + esc(r.code) + "\" data-status=\"" + esc(r.status) + "\">" +
+        "<td class=\"c-code\">" + decLink(r.code) + "</td>" +
+        "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + "</td>" +
+        "<td class=\"c-status\"><button type=\"button\" class=\"chip " + Decisions.statusClass(r.status) + "\" data-act=\"status\"" + (removed ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
+        "<td class=\"c-when\">" + esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span></td>" +
+        "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + (removed ? "" : "<div class=\"acts\"><button type=\"button\" class=\"link\" data-act=\"links\">Edit links</button><button type=\"button\" class=\"link\" data-act=\"move\">Move</button></div>") + "</td>" +
+        "<td class=\"c-state\" data-label=\"In code\">" + esc(r.codeState) + (issues ? " " + issues : "") + "</td>" +
+        "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(r.code) + "\"><span class=\"hint\">...</span></td></tr>";
+    };
+    const thead = "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
+    const draw = (focus) => {
+      const g = S.dec.games.find((x) => x.path === p);
+      if (!g || !g.data) return;
+      data = g.data;
+      const secs = Decisions.sections(data);
+      const n = Decisions.attention(data.rows);
+      box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + (n ? "<span class=\"count\" title=\"Need attention\">" + n + "</span>" : "") +
+        (data.codeRepo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(data.codeRepo) + "\">" + esc(data.codeRepo) + "</a>" : "") + "</div>" +
+        (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
+          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + (s.attention ? "<span class=\"count\">" + s.attention + "</span>" : ""),
+          s.topics.map((tp) => "<h3 class=\"dec-topic\">" + esc(tp.topic || "No topic") + "</h3><table class=\"dec-table\">" + thead + "<tbody>" + tp.rows.map(rowHtml).join("") + "</tbody></table>").join("") || "<p class=\"hint\">No rows.</p>",
+          true, "dec-area")).join("") : "<p class=\"empty\">No decisions yet.</p>");
+      fillCites();
+      if (focus) focusDecision(focus);
+    };
+    box.addEventListener("click", (e) => {
+      const a = e.target.closest("a.dec-link");
+      if (a && a.getAttribute("href") === location.hash) { e.preventDefault(); focusDecision(a.textContent); return; }
+      const b = e.target.closest("[data-act]");
+      if (!b) return;
+      const row = data.rows.find((r) => r.code === b.closest("tr").getAttribute("data-code"));
+      if (!row) return;
+      const act = b.getAttribute("data-act");
+      if (act === "status") statusDialog(p, row, data);
+      else if (act === "links") linksDialog(p, row);
+      else if (act === "move") moveDialog(p, row, data);
+    });
+    S.redraw = draw;
+    S.cleanup = () => { S.redraw = null; };
+    draw(S.focus);
+    citations().then((m) => { cites = m; if (S.redraw === draw) fillCites(); });
+    if (S.wantAdd === p) { S.wantAdd = null; addDecision(p); }
+  }
+
+  async function signer() {
+    if (S.user) return S.user;
+    try { return await S.userReady; } catch (err) { return null; }
+  }
+
+  async function decisionOp(p, op) {
+    if (op.op === "add" || op.op === "status") {
+      const by = await signer();
+      if (!by) throw new Error("Your GitHub name is not known yet. Try again in a moment.");
+      op.by = by;
+      op.at = Decisions.stamp();
+    }
+    await refreshDecisions();
+    const text = await currentText(p);
+    if (text === null) throw new Error(p + " is not in the repo.");
+    if (op.op === "add") op.code = Decisions.nextCode(S.dec.games.filter((g) => g.data).map((g) => g.data));
+    const data = Decisions.parse(text);
+    Decisions.apply(data, op, decOptions(p));
+    const old = S.drafts[p] && !S.drafts[p].deleted ? S.drafts[p] : null;
+    const d = old || { base: (S.files.get(p) || {}).sha || null };
+    if (!d.ops) { d.ops = []; if (old) d.seed = text; }
+    d.ops.push(op);
+    d.text = Decisions.serialize(data);
+    S.drafts[p] = d;
+    storeDrafts();
+    refreshSave();
+    await refreshDecisions();
+    if (S.redraw && S.path === p) S.redraw(op.code);
+  }
+
+  function onSubmit(box, run) {
+    const form = $("form", box);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      Promise.resolve().then(() => run(form)).then(closeDialog).catch((err) => { $("[data-err]", form).textContent = err.message; });
+    });
+  }
+  const formEnd = (label) => "<p class=\"error\" data-err></p><div class=\"row\"><button type=\"submit\" class=\"save dirty\">" + esc(label) + "</button></div>";
+
+  function placeFields(data, area, topic) {
+    return "<label>Area<input name=\"area\" list=\"decAreas\" required autocomplete=\"off\" value=\"" + esc(area) + "\"></label>" +
+      "<label>Topic<input name=\"topic\" list=\"decTopics\" required autocomplete=\"off\" value=\"" + esc(topic) + "\"></label>" +
+      "<datalist id=\"decAreas\">" + data.areas.map((a) => "<option value=\"" + esc(a.name) + "\">").join("") + "</datalist><datalist id=\"decTopics\"></datalist>";
+  }
+  function wirePlace(box, data) {
+    const area = $("[name=area]", box), list = $("#decTopics", box);
+    const fill = () => {
+      const a = data.areas.find((x) => x.name === area.value.trim());
+      const topics = a ? a.topics : [...new Set([].concat(...data.areas.map((x) => x.topics)))];
+      list.innerHTML = topics.map((t) => "<option value=\"" + esc(t) + "\">").join("");
+    };
+    area.addEventListener("input", fill);
+    fill();
+  }
+
+  function addDecision(p) {
+    const g = S.dec.games.find((x) => x.path === p);
+    if (!g || !g.data) { toast("This decisions file cannot be read."); return; }
+    const box = openDialog("New decision", "<form class=\"decform\">" +
+      "<label>Title<input name=\"title\" maxlength=\"60\" required autocomplete=\"off\"></label>" +
+      "<label>Description<textarea name=\"description\" rows=\"5\"></textarea></label>" +
+      placeFields(g.data, "", "") +
+      "<label>Replaces (codes, optional)<input name=\"replaces\" autocomplete=\"off\" placeholder=\"DEC-00012\"></label>" + formEnd("Add") + "</form>");
+    wirePlace(box, g.data);
+    onSubmit(box, (f) => decisionOp(p, { op: "add", title: field(f, "title"), description: field(f, "description"), area: field(f, "area"), topic: field(f, "topic"), replaces: splitCodes(field(f, "replaces")) }));
+    $("[name=title]", box).focus();
+  }
+
+  function statusDialog(p, row, data) {
+    const to = Decisions.targets(row);
+    if (!to.length) return;
+    const box = openDialog(row.code + " status", "<p>" + esc(row.title) + "</p><div class=\"chips\">" + to.map((s) => "<button type=\"button\" class=\"chip " + Decisions.statusClass(s) + "\" data-to=\"" + esc(s) + "\">" + esc(s) + "</button>").join("") + "</div><form class=\"decform\" hidden></form>");
+    const form = $("form", box);
+    box.querySelectorAll("[data-to]").forEach((b) => b.addEventListener("click", () => {
+      const s = b.getAttribute("data-to");
+      box.querySelectorAll("[data-to]").forEach((x) => x.classList.toggle("on", x === b));
+      const need = Decisions.needs(s);
+      const input = need === "review" ? "<label>Review link (a URL or a path in the repo)<input name=\"field\" required autocomplete=\"off\" value=\"" + esc(row.review) + "\"></label>"
+        : need === "blockedBy" ? "<label>Blocked by (codes)<input name=\"field\" required autocomplete=\"off\" value=\"" + esc(row.blockedBy.join(", ")) + "\"></label>"
+        : need === "reason" ? "<label>Reason<textarea name=\"field\" rows=\"3\" required></textarea></label>" : "";
+      const gone = s === "Decided" ? row.replaces.filter((c) => { const r = data.rows.find((x) => x.code === c); return r && r.status !== "Removed"; }) : [];
+      const note = s === "Decided" ? "<p class=\"hint\">Decided is final." + (gone.length ? " This also sets Removed on " + gone.join(", ") + "." : "") + "</p>" : s === "Removed" ? "<p class=\"hint\">Removed is final. The row stays in the table.</p>" : "";
+      form.innerHTML = input + note + formEnd("Set " + s);
+      form.setAttribute("data-to", s);
+      form.hidden = false;
+      const el = $("[name=field]", form);
+      if (el) el.focus();
+    }));
+    onSubmit(box, (f) => {
+      const s = f.getAttribute("data-to");
+      const need = Decisions.needs(s);
+      const op = { op: "status", code: row.code, to: s };
+      if (need) op[need] = need === "blockedBy" ? splitCodes(field(f, "field")) : field(f, "field");
+      return decisionOp(p, op);
+    });
+  }
+
+  function linksDialog(p, row) {
+    const box = openDialog(row.code + " links", "<form class=\"decform\">" +
+      (row.status === "Decided" ? "" : "<label>Replaces (codes)<input name=\"replaces\" autocomplete=\"off\" value=\"" + esc(row.replaces.join(", ")) + "\"></label>") +
+      "<label>Blocked by (codes)<input name=\"blockedBy\" autocomplete=\"off\" value=\"" + esc(row.blockedBy.join(", ")) + "\"></label>" +
+      "<label>Review (a URL or a path in the repo)<input name=\"review\" autocomplete=\"off\" value=\"" + esc(row.review) + "\"></label>" + formEnd("Apply") + "</form>");
+    onSubmit(box, (f) => {
+      const op = { op: "links", code: row.code };
+      const replaces = field(f, "replaces");
+      if (replaces !== null && splitCodes(replaces).join() !== row.replaces.join()) op.replaces = splitCodes(replaces);
+      if (splitCodes(field(f, "blockedBy")).join() !== row.blockedBy.join()) op.blockedBy = splitCodes(field(f, "blockedBy"));
+      if (field(f, "review").trim() !== row.review) op.review = field(f, "review").trim();
+      return Object.keys(op).length > 2 ? decisionOp(p, op) : null;
+    });
+  }
+
+  function moveDialog(p, row, data) {
+    const box = openDialog(row.code + " area and topic", "<form class=\"decform\">" + placeFields(data, row.area, row.topic) + formEnd("Move") + "</form>");
+    wirePlace(box, data);
+    onSubmit(box, (f) => {
+      const area = field(f, "area").trim(), topic = field(f, "topic").trim();
+      return area === row.area && topic === row.topic ? null : decisionOp(p, { op: "move", code: row.code, area, topic });
+    });
+  }
+
+  function newDecision(p) {
+    if (S.path === p && S.redraw) addDecision(p);
+    else { S.wantAdd = p; location.hash = "#/" + p; }
   }
 
   async function syncFolder(folder) {
@@ -764,17 +1186,35 @@
     return "<div class=\"diff\">" + patch.split("\n").map((l) => "<div class=\"dl " + (l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "gap" : "") + "\">" + esc(l.length > 4000 ? l.slice(0, 4000) + " ..." : l) + "</div>").join("") + "</div>";
   }
 
-  function newFile(kind) {
-    const folder = kind === "board" ? "boards/" : "decisions/";
+  function slugOf(label) {
+    return label.trim().toLowerCase().replace(/[^a-z0-9/._-]+/g, "-").replace(/^-+|-+$/g, "").replace(/^\/+/, "");
+  }
+
+  function newFile(kind, folder) {
     const suffix = kind === "board" ? ".excalidraw" : ".md";
     const label = prompt(kind === "board" ? "Name of the new board" : "Name of the new page. Put a folder first to choose the folder (for example: notes/zones).", "");
     if (!label) return;
-    let p = label.trim().toLowerCase().replace(/[^a-z0-9/._-]+/g, "-").replace(/^-+|-+$/g, "").replace(/^\/+/, "");
+    let p = slugOf(label);
     if (!p) return;
-    if (!p.includes("/")) p = folder + p;
+    if (folder) p = folder + p;
+    else if (!p.includes("/")) p = (kind === "board" ? "boards/" : "decisions/") + p;
     if (!p.endsWith(suffix)) p += suffix;
     if (!exists(p)) setDraft(p, kind === "board" ? NEW_BOARD : "# " + label.trim().split("/").pop() + "\n\n");
     if (kind !== "board") keep("design.pageMode", "edit");
+    renderFiles();
+    location.hash = "#/" + p;
+  }
+
+  function newGame() {
+    const label = prompt("Name of the new game", "");
+    if (!label) return;
+    const g = slugOf(label).replace(/\/+/g, "-").replace(/^-+|-+$/g, "");
+    if (!g) return;
+    const p = g + "/decisions.json";
+    if (!exists(p)) {
+      if (!exists(g + "/README.md")) setDraft(g + "/README.md", "# " + label.trim() + "\n");
+      setDraft(p, Decisions.serialize({ codeRepo: "", areas: [], rows: [] }));
+    }
     renderFiles();
     location.hash = "#/" + p;
   }
@@ -787,9 +1227,11 @@
       const before = S.path ? (S.files.get(S.path) || {}).sha : null;
       const folder = S.path && kindOf(S.path) === "live" ? folderOf(S.path) : null;
       const old = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
-      await loadTree(head);
+      const notes = await loadTree(head);
+      tellRebase(notes, false);
       const now = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
-      if (S.path && !S.drafts[S.path] && ((S.files.get(S.path) || {}).sha !== before || old !== now)) {
+      if (notes.some((n) => n.path === S.path)) open(S.path);
+      else if (S.path && !S.drafts[S.path] && ((S.files.get(S.path) || {}).sha !== before || old !== now)) {
         toast("New saves came in. The view now shows them.");
         open(S.path);
       }
@@ -839,10 +1281,12 @@
     $("#login").hidden = true;
     $("#app").hidden = false;
     $(".brand").textContent = C.title;
-    gh.user().then((u) => { $("#who").textContent = u.login; }).catch(() => {});
+    S.userReady = gh.user().then((u) => { S.user = u.login; window.DesignApp.user = u.login; $("#who").textContent = u.login; return u.login; });
+    S.userReady.catch(() => {});
     loadDrafts();
-    await loadTree(head);
+    const notes = await loadTree(head);
     route();
+    tellRebase(notes, false);
   }
 
   function showLogin() {
@@ -864,6 +1308,22 @@
   $("#menu").addEventListener("click", () => document.body.classList.toggle("nav-open"));
   $("#newPage").addEventListener("click", () => newFile("page"));
   $("#newBoard").addEventListener("click", () => newFile("board"));
+  $("#files").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-new]");
+    if (!b) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const kind = b.getAttribute("data-new"), where = b.getAttribute("data-where");
+    if (kind === "game") newGame();
+    else if (kind === "decision") newDecision(where);
+    else newFile(kind, where);
+  });
+  document.addEventListener("toggle", (e) => {
+    const key = e.target.getAttribute && e.target.getAttribute("data-fold");
+    if (!key || folds()[key] === e.target.open) return;
+    folds()[key] = e.target.open;
+    keep("design.folds." + C.repo, JSON.stringify(folds()));
+  }, true);
   $("#signOut").addEventListener("click", async () => {
     if (!confirm("Sign out on this device? This removes the token and the files that this device keeps. Unsaved changes stay.")) return;
     try { localStorage.removeItem(TOKEN); localStorage.removeItem(REPO); } catch (e) { return; }
@@ -878,7 +1338,13 @@
 
   let saved = null;
   try { saved = localStorage.getItem(TOKEN); } catch (e) { saved = null; }
-  window.DesignApp = { changes, refreshSave, editTag, editState, tagStates: [] };
+  window.DesignApp = {
+    changes, refreshSave, editTag, editState, tagStates: [], user: null,
+    decision(code) {
+      const hit = S.dec.index.get(String(code).trim());
+      return hit ? { code: hit.row.code, title: hit.row.title, status: hit.row.status, href: decHref(hit.row.code) } : null;
+    }
+  };
   if (saved) signIn(saved).catch(showLogin);
   else showLogin();
 })();
