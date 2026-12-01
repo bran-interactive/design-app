@@ -259,14 +259,20 @@
       return "<details class=\"change\"" + (list.length <= 3 ? " open" : "") + "><summary><span class=\"badge " + x.kind + "\">" + badge[x.kind] + "</span> <span class=\"cpath\">" + esc(x.path) + "</span> <span class=\"stat\">" + (x.kind === "error" ? "" : esc(statOf(x))) + "</span> <button type=\"button\" class=\"link\" data-discard=\"" + i + "\">Discard</button></summary>" + body + "</details>";
     }).join("");
     const box = openDialog("Save " + summary(real) + " in one commit", "<div class=\"changes\">" + items + "</div><label class=\"msg\">Commit message<textarea id=\"commitMsg\" rows=\"6\"></textarea></label><div class=\"row\"><button id=\"commit\" type=\"button\" class=\"save dirty\">Save</button></div>");
-    $("#commitMsg", box).value = defaultMessage(real);
+    const auto = defaultMessage(real);
+    $("#commitMsg", box).value = auto;
     box.querySelectorAll("[data-discard]").forEach((b) => b.addEventListener("click", (e) => {
       e.preventDefault();
       const x = list[Number(b.getAttribute("data-discard"))];
       if (!confirm("Discard the unsaved change of " + x.path + "?")) return;
       discard(x).then(() => { closeDialog(); refreshSave().then((l) => { if (l.length) openSave(); }); reopen(); });
     }));
-    $("#commit", box).addEventListener("click", () => doSave($("#commitMsg", box).value.trim() || defaultMessage(real)));
+    $("#commit", box).addEventListener("click", (e) => {
+      if (e.currentTarget.disabled) return;
+      e.currentTarget.disabled = true;
+      const typed = $("#commitMsg", box).value.trim();
+      doSave(typed && typed !== auto.trim() ? typed : null);
+    });
   }
 
   async function discard(x) {
@@ -286,7 +292,10 @@
   }
 
   function showConflicts(list) {
-    const rows = list.map((x, i) => "<div class=\"conflict\"><code>" + esc(x.path) + "</code><div class=\"row\"><button type=\"button\" data-mine=\"" + i + "\">Keep mine</button><button type=\"button\" data-theirs=\"" + i + "\">Take the saved version</button></div></div>").join("");
+    // A decisions file with raw text in its draft: that text would replace the rows of the other save, so only "take".
+    const raw = (x) => isDecisions(x.path) && (!x.ops || !x.ops.length || (S.drafts[x.path] || {}).seed !== undefined);
+    const rows = list.map((x, i) => "<div class=\"conflict\"><code>" + esc(x.path) + "</code>" + (raw(x) ? "<p class=\"hint\">Your text of this decisions file cannot replace the other save.</p>" : "") +
+      "<div class=\"row\">" + (raw(x) ? "" : "<button type=\"button\" data-mine=\"" + i + "\">Keep mine</button>") + "<button type=\"button\" data-theirs=\"" + i + "\">Take the saved version</button></div></div>").join("");
     const box = openDialog("Another person saved the same files", "<p>Since you started to change these files, another save changed them too. For each file, keep your text (it replaces the other save) or take the saved version (your change goes). Then press Save again.</p>" + rows);
     box.querySelectorAll("[data-mine]").forEach((b) => b.addEventListener("click", () => {
       const x = list[Number(b.getAttribute("data-mine"))];
@@ -326,7 +335,7 @@
           ? { path: x.path, mode: "100644", type: "blob", sha: null }
           : { path: x.path, mode: (S.files.get(x.path) || {}).mode || "100644", type: "blob", content: x.text });
         try {
-          const saved = await S.gh.commitChanges(S.head, entries, message);
+          const saved = await S.gh.commitChanges(S.head, entries, message || defaultMessage(list));
           list.forEach((x) => {
             if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); delete S.drafts[x.path]; }
             else if (S.drafts[x.path] && (S.drafts[x.path].deleted ? x.kind === "deleted" : S.drafts[x.path].text === x.text)) delete S.drafts[x.path];
@@ -346,6 +355,7 @@
       toast("Not saved: " + err.message);
     } finally {
       S.busy = false;
+      if ($("#commit")) $("#commit").disabled = false;
       refreshSave();
     }
   }
@@ -367,40 +377,73 @@
 
   async function refreshDecisions() {
     const games = [];
-    for (const p of allPaths().filter(isDecisions)) games.push({ game: gameOf(p), path: p, data: await decisionData(p) });
+    for (const p of allPaths().filter(isDecisions)) {
+      const data = await decisionData(p);
+      games.push({ game: gameOf(p), path: p, data, codes: data ? Decisions.allCodes(data) : Decisions.codesIn(await currentText(p)) });
+    }
     const index = new Map();
-    games.forEach((g) => { if (g.data) g.data.rows.forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
+    games.forEach((g) => { if (g.data) Decisions.views(g.data).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
     S.dec = { games, index };
     document.querySelectorAll("#files [data-count]").forEach((el) => {
       const g = games.find((x) => x.game === el.getAttribute("data-count"));
-      const n = g && g.data ? Decisions.attention(g.data.rows) : 0;
+      const n = g && g.data ? Decisions.attention(Decisions.views(g.data)) : 0;
       el.textContent = n ? String(n) : "";
     });
   }
 
   function decOptions(p) {
     const other = (c) => { const hit = S.dec.index.get(c); return !!hit && hit.path !== p; };
-    return { exists: other, taken: other };
+    const taken = (c) => S.dec.games.some((g) => g.path !== p && g.codes.includes(c));
+    return { exists: other, taken };
   }
 
-  // A decisions draft keeps its changes as ops; when the saved file moved on, re-apply them on the fresh file.
+  // A decisions draft keeps its changes as ops. When the tree changes, re-apply the ops of all decisions drafts
+  // on the fresh files, with one code sequence for all games; carry new codes into the other unsaved drafts.
   async function rebaseDecisions() {
     const notes = [];
-    for (const p of Object.keys(S.drafts)) {
-      const d = S.drafts[p];
-      const f = S.files.get(p);
-      if (!d.ops || d.deleted || !isDecisions(p) || !f || f.sha === (d.base || null)) continue;
-      if (d.seed !== undefined && d.base) continue;
-      const others = [];
-      for (const q of allPaths().filter((x) => isDecisions(x) && x !== p)) { const data = await decisionData(q); if (data) others.push(data); }
-      const taken = new Set();
-      others.forEach((o) => o.rows.forEach((r) => taken.add(r.code)));
-      const res = Decisions.rebase(await baseText(p), d.ops, { taken: (c) => taken.has(c), exists: (c) => taken.has(c), max: Decisions.maxCode(others) });
-      d.base = f.sha;
-      d.text = res.text;
-      d.ops = res.ops;
-      delete d.seed;
-      notes.push({ path: p, renumbered: res.renumbered, dropped: res.dropped });
+    const items = [], moved = new Map();
+    const paths = [...new Set([...S.files.keys(), ...Object.keys(S.drafts)])].filter(isDecisions).sort();
+    for (const p of paths) {
+      try {
+        const d = S.drafts[p];
+        const f = S.files.get(p);
+        const changed = !!d && !!f && f.sha !== (d.base || null);
+        if (d && d.ops && !d.deleted && !(changed && d.seed !== undefined && d.base)) {
+          const text = changed ? await baseText(p) : d.seed !== undefined ? d.seed : f ? await baseText(p) : "";
+          items.push({ path: p, text, ops: d.ops });
+          moved.set(p, changed);
+        } else {
+          const text = d && !d.deleted ? d.text : f ? await baseText(p) : null;
+          if (text !== null) items.push({ path: p, text, ops: null });
+        }
+      } catch (err) {
+        continue;
+      }
+    }
+    let res;
+    try { res = Decisions.rebaseAll(items); } catch (err) { return notes; }
+    res.files.forEach((r) => {
+      const d = S.drafts[r.path];
+      if (r.error) return;
+      const changed = moved.get(r.path);
+      const renumbered = Object.keys(r.renumbered).length > 0;
+      if (!changed && r.text === d.text && !r.dropped.length && !renumbered && r.ops.length === d.ops.length) return;
+      if (changed) { d.base = S.files.get(r.path).sha; delete d.seed; }
+      d.text = r.text;
+      d.ops = r.ops;
+      notes.push({ path: r.path, renumbered: r.renumbered, dropped: r.dropped });
+    });
+    if (Object.keys(res.renumbered).length) {
+      Object.keys(S.drafts).forEach((p) => {
+        const d = S.drafts[p];
+        if (isDecisions(p) || d.deleted || typeof d.text !== "string") return;
+        const text = Decisions.renumberText(d.text, res.renumbered);
+        if (text === d.text) return;
+        const shown = S.path && (p === S.path || (kindOf(S.path) === "live" && p.startsWith(folderOf(S.path))));
+        if (shown && S.cleanup) { S.cleanup(); S.cleanup = null; }
+        d.text = Decisions.renumberText(d.text, res.renumbered);
+        notes.push({ path: shown ? S.path : p, renumbered: {}, dropped: [] });
+      });
     }
     if (notes.length) storeDrafts();
     return notes;
@@ -664,7 +707,7 @@
 
   function decLink(code) {
     const href = decHref(code);
-    return href ? "<a class=\"dec-link\" href=\"" + esc(href) + "\">" + code + "</a>" : "<span class=\"dec-unknown\" title=\"Unknown decision\">" + code + "</span>";
+    return href ? "<a class=\"dec-link\" href=\"" + esc(href) + "\">" + esc(code) + "</a>" : "<span class=\"dec-unknown\" title=\"Unknown decision\">" + esc(code) + "</span>";
   }
   function decText(text) { return esc(text).replace(/DEC-\d{5}/g, (c) => decLink(c)); }
   function splitCodes(s) { return String(s).split(/[\s,;]+/).filter(Boolean); }
@@ -723,14 +766,20 @@
     await refreshDecisions();
     const text = await currentText(p);
     if (S.path !== p) return;
-    try { Decisions.parse(text); } catch (err) { return viewText(p, main); }
     const game = gameOf(p);
+    try { Decisions.parse(text); } catch (err) {
+      if (S.wantAdd === p) S.wantAdd = null;
+      $("#fileHistory", setTools("<button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>")).addEventListener("click", () => showFileHistory(p));
+      main.innerHTML = "<div class=\"decs\"><div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2></div><p class=\"error\">This file does not parse: " + esc(err.message) + "</p>" +
+        "<p class=\"hint\">The table cannot show it and takes no change until the file is fixed.</p><details class=\"change\"><summary>Text of the file</summary><pre class=\"mono\">" + esc(text) + "</pre></details></div>";
+      return;
+    }
     const t = setTools("<button type=\"button\" class=\"ghost\" id=\"addDec\">+ Decision</button><button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>");
     $("#addDec", t).addEventListener("click", () => addDecision(p));
     $("#fileHistory", t).addEventListener("click", () => showFileHistory(p));
     main.innerHTML = "<div class=\"decs\"></div>";
     const box = $(".decs", main);
-    let data = null, cites = null;
+    let data = null, cites = null, repo = "";
     const fillCites = () => {
       if (!cites) return;
       box.querySelectorAll("[data-cite]").forEach((td) => {
@@ -749,14 +798,14 @@
       if (der.replacedBy.length) links.push("Replaced by " + codes(der.replacedBy));
       if (der.blocks.length) links.push("Blocks " + codes(der.blocks));
       if (der.proposed.length) links.push("Replacement proposed: " + codes(der.proposed));
-      const issues = r.issues.map((n) => data.codeRepo
-        ? "<a target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(data.codeRepo) + "/issues/" + encodeURIComponent(n) + "\">#" + esc(n) + "</a>"
+      const issues = r.issues.map((n) => repo
+        ? "<a target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "/issues/" + encodeURIComponent(n) + "\">#" + esc(n) + "</a>"
         : "#" + esc(n)).join(" ");
       const removed = r.status === "Removed";
       return "<tr id=\"dec-" + esc(r.code) + "\" data-code=\"" + esc(r.code) + "\" data-status=\"" + esc(r.status) + "\">" +
         "<td class=\"c-code\">" + decLink(r.code) + "</td>" +
         "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + "</td>" +
-        "<td class=\"c-status\"><button type=\"button\" class=\"chip " + Decisions.statusClass(r.status) + "\" data-act=\"status\"" + (removed ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
+        "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (removed ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
         "<td class=\"c-when\">" + esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span></td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + (removed ? "" : "<div class=\"acts\"><button type=\"button\" class=\"link\" data-act=\"links\">Edit links</button><button type=\"button\" class=\"link\" data-act=\"move\">Move</button></div>") + "</td>" +
         "<td class=\"c-state\" data-label=\"In code\">" + esc(r.codeState) + (issues ? " " + issues : "") + "</td>" +
@@ -767,10 +816,14 @@
       const g = S.dec.games.find((x) => x.path === p);
       if (!g || !g.data) return;
       data = g.data;
+      repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
       const secs = Decisions.sections(data);
-      const n = Decisions.attention(data.rows);
+      const n = Decisions.attention(Decisions.views(data));
+      const bad = Decisions.unreadable(data);
       box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + (n ? "<span class=\"count\" title=\"Need attention\">" + n + "</span>" : "") +
-        (data.codeRepo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(data.codeRepo) + "\">" + esc(data.codeRepo) + "</a>" : "") + "</div>" +
+        (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") + "</div>" +
+        (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable rows</span><span class=\"count\">" + bad.length + "</span>",
+          bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable row</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
           "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + (s.attention ? "<span class=\"count\">" + s.attention + "</span>" : ""),
           s.topics.map((tp) => "<h3 class=\"dec-topic\">" + esc(tp.topic || "No topic") + "</h3><table class=\"dec-table\">" + thead + "<tbody>" + tp.rows.map(rowHtml).join("") + "</tbody></table>").join("") || "<p class=\"hint\">No rows.</p>",
@@ -783,7 +836,7 @@
       if (a && a.getAttribute("href") === location.hash) { e.preventDefault(); focusDecision(a.textContent); return; }
       const b = e.target.closest("[data-act]");
       if (!b) return;
-      const row = data.rows.find((r) => r.code === b.closest("tr").getAttribute("data-code"));
+      const row = Decisions.views(data).find((r) => r.code === b.closest("tr").getAttribute("data-code"));
       if (!row) return;
       const act = b.getAttribute("data-act");
       if (act === "status") statusDialog(p, row, data);
@@ -797,9 +850,16 @@
     if (S.wantAdd === p) { S.wantAdd = null; addDecision(p); }
   }
 
+  function lookupUser() {
+    S.userReady = S.gh.user().then((u) => { S.user = u.login; window.DesignApp.user = u.login; $("#who").textContent = u.login; return u.login; });
+    S.userReady.catch(() => {});
+    return S.userReady;
+  }
+
   async function signer() {
     if (S.user) return S.user;
-    try { return await S.userReady; } catch (err) { return null; }
+    try { return await S.userReady; } catch (err) { /* the lookup at sign-in failed: ask again */ }
+    try { return await lookupUser(); } catch (err) { return null; }
   }
 
   async function decisionOp(p, op) {
@@ -812,7 +872,7 @@
     await refreshDecisions();
     const text = await currentText(p);
     if (text === null) throw new Error(p + " is not in the repo.");
-    if (op.op === "add") op.code = Decisions.nextCode(S.dec.games.filter((g) => g.data).map((g) => g.data));
+    if (op.op === "add") op.code = Decisions.formatCode(Math.max(0, ...[].concat(...S.dec.games.map((g) => g.codes)).map(Decisions.codeNum)) + 1);
     const data = Decisions.parse(text);
     Decisions.apply(data, op, decOptions(p));
     const old = S.drafts[p] && !S.drafts[p].deleted ? S.drafts[p] : null;
@@ -831,7 +891,12 @@
     const form = $("form", box);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      Promise.resolve().then(() => run(form)).then(closeDialog).catch((err) => { $("[data-err]", form).textContent = err.message; });
+      if (form.busy) return;
+      form.busy = true;
+      const btn = $("[type=submit]", form);
+      if (btn) btn.disabled = true;
+      Promise.resolve().then(() => run(form)).then(closeDialog).catch((err) => { $("[data-err]", form).textContent = err.message; })
+        .finally(() => { form.busy = false; if (btn) btn.disabled = false; });
     });
   }
   const formEnd = (label) => "<p class=\"error\" data-err></p><div class=\"row\"><button type=\"submit\" class=\"save dirty\">" + esc(label) + "</button></div>";
@@ -839,13 +904,13 @@
   function placeFields(data, area, topic) {
     return "<label>Area<input name=\"area\" list=\"decAreas\" required autocomplete=\"off\" value=\"" + esc(area) + "\"></label>" +
       "<label>Topic<input name=\"topic\" list=\"decTopics\" required autocomplete=\"off\" value=\"" + esc(topic) + "\"></label>" +
-      "<datalist id=\"decAreas\">" + data.areas.map((a) => "<option value=\"" + esc(a.name) + "\">").join("") + "</datalist><datalist id=\"decTopics\"></datalist>";
+      "<datalist id=\"decAreas\">" + Decisions.areaList(data).map((a) => "<option value=\"" + esc(a.name) + "\">").join("") + "</datalist><datalist id=\"decTopics\"></datalist>";
   }
   function wirePlace(box, data) {
-    const area = $("[name=area]", box), list = $("#decTopics", box);
+    const area = $("[name=area]", box), list = $("#decTopics", box), areas = Decisions.areaList(data);
     const fill = () => {
-      const a = data.areas.find((x) => x.name === area.value.trim());
-      const topics = a ? a.topics : [...new Set([].concat(...data.areas.map((x) => x.topics)))];
+      const a = areas.find((x) => x.name === area.value.trim());
+      const topics = a ? a.topics : [...new Set([].concat(...areas.map((x) => x.topics)))];
       list.innerHTML = topics.map((t) => "<option value=\"" + esc(t) + "\">").join("");
     };
     area.addEventListener("input", fill);
@@ -877,8 +942,8 @@
       const input = need === "review" ? "<label>Review link (a URL or a path in the repo)<input name=\"field\" required autocomplete=\"off\" value=\"" + esc(row.review) + "\"></label>"
         : need === "blockedBy" ? "<label>Blocked by (codes)<input name=\"field\" required autocomplete=\"off\" value=\"" + esc(row.blockedBy.join(", ")) + "\"></label>"
         : need === "reason" ? "<label>Reason<textarea name=\"field\" rows=\"3\" required></textarea></label>" : "";
-      const gone = s === "Decided" ? row.replaces.filter((c) => { const r = data.rows.find((x) => x.code === c); return r && r.status !== "Removed"; }) : [];
-      const note = s === "Decided" ? "<p class=\"hint\">Decided is final." + (gone.length ? " This also sets Removed on " + gone.join(", ") + "." : "") + "</p>" : s === "Removed" ? "<p class=\"hint\">Removed is final. The row stays in the table.</p>" : "";
+      const gone = s === "Decided" ? row.replaces.filter((c) => { const r = Decisions.views(data).find((x) => x.code === c); return r && r.status !== "Removed"; }) : [];
+      const note = s === "Decided" ? "<p class=\"hint\">Decided is final." + (gone.length ? " This also sets Removed on " + esc(gone.join(", ")) + "." : "") + "</p>" : s === "Removed" ? "<p class=\"hint\">Removed is final. The row stays in the table.</p>" : "";
       form.innerHTML = input + note + formEnd("Set " + s);
       form.setAttribute("data-to", s);
       form.hidden = false;
@@ -1131,7 +1196,7 @@
     try {
       const commits = await S.gh.commits(p);
       if (!commits.length) { box.innerHTML = "<p>This file has no saves yet.</p>"; return; }
-      box.innerHTML = "<div class=\"commits\">" + commits.map((c, i) => "<button type=\"button\" class=\"commit\" data-i=\"" + i + "\"><b>" + esc(c.commit.message.split("\n")[0]) + "</b><span>" + esc((c.author && c.author.login) || c.commit.author.name) + " &middot; " + esc(when(c.commit.author.date)) + " &middot; " + c.sha.slice(0, 7) + "</span></button>").join("") + "</div><div id=\"version\"></div>";
+      box.innerHTML = "<div class=\"commits\">" + commits.map((c, i) => "<button type=\"button\" class=\"commit\" data-i=\"" + i + "\"><b>" + esc(c.commit.message.split("\n")[0]) + "</b><span>" + esc((c.author && c.author.login) || c.commit.author.name) + " &middot; " + esc(when(c.commit.author.date)) + " &middot; " + esc(c.sha.slice(0, 7)) + "</span></button>").join("") + "</div><div id=\"version\"></div>";
       box.querySelectorAll(".commit").forEach((b) => b.addEventListener("click", () => showVersion(p, commits[Number(b.getAttribute("data-i"))], box)));
     } catch (err) {
       box.innerHTML = "<p class=\"error\">" + esc(err.message) + "</p>";
@@ -1145,14 +1210,14 @@
     if (!sha) { out.innerHTML = "<p>The file is not in this save.</p>"; return; }
     const text = dec.decode(await bytesOf(sha));
     const now = await currentText(p);
-    out.innerHTML = "<div class=\"vhead\"><b>" + esc(c.sha.slice(0, 7)) + "</b> " + esc(when(c.commit.author.date)) + "<span class=\"grow\"></span><button type=\"button\" id=\"vDiff\" class=\"ghost\">Changes from this version to now</button><button type=\"button\" id=\"vRestore\">Restore this version</button></div><div id=\"vBody\" class=\"vbody\"></div>";
-    const body = $("#vBody", out);
     const k = kindOf(p);
+    out.innerHTML = "<div class=\"vhead\"><b>" + esc(c.sha.slice(0, 7)) + "</b> " + esc(when(c.commit.author.date)) + "<span class=\"grow\"></span><button type=\"button\" id=\"vDiff\" class=\"ghost\">Changes from this version to now</button>" + (k === "decisions" ? "" : "<button type=\"button\" id=\"vRestore\">Restore this version</button>") + "</div><div id=\"vBody\" class=\"vbody\"></div>";
+    const body = $("#vBody", out);
     if (k === "page") { const a = document.createElement("article"); a.className = "md"; renderMarkdown(text, p, a); body.appendChild(a); }
     else if (k === "board") body.appendChild(await boardSvg(text));
     else body.innerHTML = "<pre class=\"mono\">" + esc(text.length > 200000 ? text.slice(0, 200000) + "\n..." : text) + "</pre>";
     $("#vDiff", out).addEventListener("click", () => { body.innerHTML = diffHtml(text, now); });
-    $("#vRestore", out).addEventListener("click", () => {
+    if (k !== "decisions") $("#vRestore", out).addEventListener("click", () => {
       if (S.cleanup) { S.cleanup(); S.cleanup = null; }
       setDraft(p, text);
       closeDialog();
@@ -1165,7 +1230,7 @@
     const box = openDialog("All saves", "<p>Loading...</p>");
     try {
       const commits = await S.gh.commits(null, page);
-      box.innerHTML = "<div class=\"commits\">" + commits.map((c, i) => "<button type=\"button\" class=\"commit\" data-i=\"" + i + "\"><b>" + esc(c.commit.message.split("\n")[0]) + "</b><span>" + esc((c.author && c.author.login) || c.commit.author.name) + " &middot; " + esc(when(c.commit.author.date)) + " &middot; " + c.sha.slice(0, 7) + "</span></button>").join("") + "</div>" + (commits.length === 30 ? "<button type=\"button\" class=\"ghost\" id=\"older\">Older saves</button>" : "") + "<div id=\"version\"></div>";
+      box.innerHTML = "<div class=\"commits\">" + commits.map((c, i) => "<button type=\"button\" class=\"commit\" data-i=\"" + i + "\"><b>" + esc(c.commit.message.split("\n")[0]) + "</b><span>" + esc((c.author && c.author.login) || c.commit.author.name) + " &middot; " + esc(when(c.commit.author.date)) + " &middot; " + esc(c.sha.slice(0, 7)) + "</span></button>").join("") + "</div>" + (commits.length === 30 ? "<button type=\"button\" class=\"ghost\" id=\"older\">Older saves</button>" : "") + "<div id=\"version\"></div>";
       if ($("#older", box)) $("#older", box).addEventListener("click", () => showAllHistory((page || 1) + 1));
       box.querySelectorAll(".commit").forEach((b) => b.addEventListener("click", async () => {
         const c = commits[Number(b.getAttribute("data-i"))];
@@ -1281,8 +1346,7 @@
     $("#login").hidden = true;
     $("#app").hidden = false;
     $(".brand").textContent = C.title;
-    S.userReady = gh.user().then((u) => { S.user = u.login; window.DesignApp.user = u.login; $("#who").textContent = u.login; return u.login; });
-    S.userReady.catch(() => {});
+    lookupUser();
     loadDrafts();
     const notes = await loadTree(head);
     route();
@@ -1329,6 +1393,13 @@
     try { localStorage.removeItem(TOKEN); localStorage.removeItem(REPO); } catch (e) { return; }
     await Promise.all(["design-files", "design-blobs"].map((c) => caches.delete(c)));
     location.reload();
+  });
+  // Another tab of this app changed the unsaved drafts: take its list, so this tab does not keep old ops.
+  window.addEventListener("storage", (e) => {
+    if (!DRAFTS || !S.head || e.key !== DRAFTS) return;
+    loadDrafts();
+    renderFiles();
+    refreshDecisions().then(() => { if (S.redraw) S.redraw(); });
   });
   window.addEventListener("hashchange", route);
   window.addEventListener("focus", () => { checkRemote(); refreshSave(); });

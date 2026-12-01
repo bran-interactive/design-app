@@ -94,6 +94,8 @@ a.dec-chip, span.dec-chip { padding: 0 6px; border-radius: 4px; font-size: .9em;
 .decs details.dec-area { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px; background: var(--panel); }
 .decs details.dec-area > summary { padding: 10px 12px; cursor: pointer; font-weight: 600; display: flex; gap: 8px; align-items: center; }
 .decs details.dec-area .label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.decs pre.mono { margin: 0; padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow: auto; }
+.dec-bad { padding: 4px 12px; border-top: 1px solid var(--line); }
 .dec-topic { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 12px 12px 4px; }
 .dec-table { width: 100%; border-collapse: collapse; font-size: 14px; table-layout: fixed; }
 .dec-table th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 4px 8px; }

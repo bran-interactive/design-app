@@ -68,8 +68,8 @@ test("to Review needs a review link", () => {
 test("to Blocked needs an existing blocker that is not the row", () => {
   const d = table([row("DEC-00001"), row("DEC-00002")]);
   assert.throws(() => D.apply(d, status("DEC-00001", "Blocked")), /Blocked needs/);
-  assert.throws(() => D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00001"] })), /Blocked needs/);
-  assert.throws(() => D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00099"] })), /Blocked needs/);
+  assert.throws(() => D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00001"] })), /block itself/);
+  assert.throws(() => D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00099"] })), /DEC-00099 is not a row/);
   D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00099"] }), { exists: (c) => c === "DEC-00099" });
   assert.equal(d.rows[0].status, "Blocked");
   const e = table([row("DEC-00001"), row("DEC-00002")]);
@@ -229,4 +229,130 @@ test("describe and labels for the save dialog", () => {
 
 test("codesIn finds each code once", () => {
   assert.deepEqual(D.codesIn("a DEC-00001, DEC-00002 and DEC-00001; DEC-1 no"), ["DEC-00001", "DEC-00002"]);
+});
+
+test("to Blocked: every code exists and none is the row itself; links op the same", () => {
+  const d = table([row("DEC-00001"), row("DEC-00002")]);
+  assert.throws(() => D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00002", "DEC-00001"] })), /block itself/);
+  assert.throws(() => D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00002", "DEC-00099"] })), /DEC-00099 is not a row/);
+  assert.equal(d.rows[0].status, "Undecided");
+  assert.throws(() => D.apply(d, { op: "links", code: "DEC-00001", blockedBy: ["DEC-00002", "DEC-00099"] }), /DEC-00099 is not a row/);
+  assert.throws(() => D.apply(d, { op: "links", code: "DEC-00001", blockedBy: ["DEC-00001"] }), /block itself/);
+  D.apply(d, status("DEC-00001", "Blocked", { blockedBy: ["DEC-00002", "DEC-00050"] }), { exists: (c) => c === "DEC-00050" });
+  assert.deepEqual(d.rows[0].blockedBy, ["DEC-00002", "DEC-00050"]);
+});
+
+test("parse keeps what it does not understand; serialize writes it back as it was", () => {
+  const raw = {
+    codeRepo: 7,
+    areas: [{ name: "A", topics: ["t1"], color: "red" }, "odd area"],
+    rows: [
+      row("DEC-00001"),
+      "not a row",
+      42,
+      { code: "DEC-00002", title: "Other writer", replaces: "DEC-00001", review: { url: "x" }, extra: [1, { a: 2 }] },
+      { code: "DEC-00003", title: "Fields missing", status: "Proposed", note: "kept" }
+    ],
+    meta: { v: 2 }
+  };
+  const text = JSON.stringify(raw);
+  const d = D.parse(text);
+  const out = D.serialize(d);
+  assert.deepEqual(JSON.parse(out), raw);
+  assert.equal(D.serialize(D.parse(out)), out);
+  assert.ok(out.includes("\n    \"not a row\",\n    42,\n"));
+  assert.deepEqual(D.views(d).map((r) => r.code), ["DEC-00001", "DEC-00003"]);
+  assert.deepEqual(D.unreadable(d), ["not a row", 42, raw.rows[3]]);
+  const v = D.views(d)[1];
+  assert.deepEqual([v.replaces, v.review, v.codeState, v.note], [[], "", "not checked", "kept"]);
+  assert.throws(() => D.apply(d, status("DEC-00002", "Proposed")), /unreadable row/);
+  assert.throws(() => D.apply(d, add("DEC-00002")), /used already/);
+  assert.equal(D.nextCode([d]), "DEC-00004");
+  D.apply(d, status("DEC-00003", "Need Decision"));
+  D.apply(d, add("DEC-00004", { area: "A", topic: "t2" }));
+  const after = JSON.parse(D.serialize(d));
+  assert.deepEqual(after.rows.slice(0, 4), raw.rows.slice(0, 4));
+  assert.deepEqual(after.rows[4], { code: "DEC-00003", title: "Fields missing", status: "Need Decision", note: "kept", at: AT, by: "me" });
+  assert.deepEqual(after.areas, [{ name: "A", topics: ["t1", "t2"], color: "red" }, "odd area"]);
+  assert.equal(after.codeRepo, 7);
+  assert.deepEqual(after.meta, { v: 2 });
+  assert.throws(() => D.parse("{\"rows\": {}}"), /rows/);
+  assert.throws(() => D.parse("[1]"), /not a JSON object/);
+});
+
+test("rebase: ops the fresh file holds already are not applied again", () => {
+  const base = D.serialize(table([row("DEC-00001"), row("DEC-00002"), row("DEC-00003")]));
+  const ops = [
+    add("DEC-00004", { title: "mine" }),
+    { op: "links", code: "DEC-00002", review: "docs/x.md" },
+    status("DEC-00001", "Proposed"),
+    status("DEC-00001", "Decided"),
+    { op: "move", code: "DEC-00003", area: "A", topic: "t2" }
+  ];
+  const saved = D.replay(base, ops);
+  assert.equal(saved.dropped.length, 0);
+  const again = D.rebase(saved.text, ops, { max: 0 });
+  assert.equal(again.text, saved.text);
+  assert.deepEqual(again.renumbered, {});
+  assert.deepEqual(again.dropped, []);
+  assert.deepEqual(again.ops, []);
+  assert.equal(again.skipped, 5);
+  const theirs = JSON.parse(saved.text);
+  theirs.rows[1].review = "docs/other.md";
+  const later = D.rebase(JSON.stringify(theirs), ops.concat([status("DEC-00002", "Proposed")]), { max: 0 });
+  assert.equal(later.dropped.length, 0);
+  assert.deepEqual(later.ops.map(D.opLabel), ["DEC-00002 to Proposed"]);
+  assert.equal(later.data.rows[1].review, "docs/other.md");
+  assert.equal(later.data.rows.length, 4);
+});
+
+test("rebase: links and move held one by one; a same title of another person is not held", () => {
+  const remote = D.serialize(table([row("DEC-00001", { review: "r" }), row("DEC-00002", { title: "New DEC-00002", by: "other" })]));
+  const res = D.rebase(remote, [add("DEC-00002"), { op: "links", code: "DEC-00001", review: "r" }, { op: "move", code: "DEC-00001", area: "A", topic: "t1" }], { max: 0 });
+  assert.equal(res.skipped, 2);
+  assert.deepEqual(res.renumbered, { "DEC-00002": "DEC-00003" });
+  assert.deepEqual(res.data.rows.map((r) => r.code), ["DEC-00001", "DEC-00002", "DEC-00003"]);
+});
+
+test("rebaseAll: one code sequence for all games", () => {
+  const A = D.serialize(table(Array.from({ length: 10 }, (x, i) => row(D.formatCode(i + 1)))));
+  const B0 = D.serialize(table([], [{ name: "B", topics: ["b"] }]));
+  const B1 = D.serialize(table([row("DEC-00011", { area: "B", topic: "b", title: "theirs 11" }), row("DEC-00012", { area: "B", topic: "b", title: "theirs 12" })], [{ name: "B", topics: ["b"] }]));
+  // (a) game A unchanged, game B got DEC-00011 and DEC-00012 from another person
+  const opsA = [add("DEC-00011"), add("DEC-00012", { description: "after DEC-00011" })];
+  let res = D.rebaseAll([{ path: "a", text: A, ops: opsA }, { path: "b", text: B1, ops: null }]);
+  assert.deepEqual(res.renumbered, { "DEC-00011": "DEC-00013", "DEC-00012": "DEC-00014" });
+  assert.deepEqual(res.files.map((f) => f.path), ["a"]);
+  assert.deepEqual(res.files[0].data.rows.slice(10).map((r) => r.code + " " + r.description), ["DEC-00013 ", "DEC-00014 after DEC-00013"]);
+  // (b) both games have drafts: game B's draft rows count, not only its saved rows
+  const opsB = [add("DEC-00013", { area: "B", topic: "b" }), add("DEC-00014", { area: "B", topic: "b" })];
+  res = D.rebaseAll([{ path: "a", text: A, ops: opsA }, { path: "b", text: B1, ops: opsB }]);
+  const codes = [].concat(...res.files.map((f) => f.data.rows.map((r) => r.code)));
+  assert.equal(new Set(codes).size, codes.length);
+  assert.deepEqual(res.files[1].data.rows.map((r) => r.code), ["DEC-00011", "DEC-00012", "DEC-00013", "DEC-00014"]);
+  assert.deepEqual(res.files[0].data.rows.slice(10).map((r) => r.code), ["DEC-00015", "DEC-00016"]);
+  // (c) a renumbered code of game B follows in game A's blockedBy and review
+  const opsB2 = [add("DEC-00011", { area: "B", topic: "b" })];
+  const opsA2 = [status("DEC-00001", "Blocked", { blockedBy: ["DEC-00011"] }), { op: "links", code: "DEC-00002", review: "see DEC-00011" }];
+  res = D.rebaseAll([{ path: "a", text: A, ops: opsA2 }, { path: "b", text: B1, ops: opsB2 }]);
+  assert.deepEqual(res.renumbered, { "DEC-00011": "DEC-00013" });
+  assert.deepEqual(res.files[0].dropped, []);
+  assert.deepEqual(res.files[0].data.rows[0].blockedBy, ["DEC-00013"]);
+  assert.equal(res.files[0].data.rows[1].review, "see DEC-00013");
+  // codes kept when free and above all saved codes
+  res = D.rebaseAll([{ path: "a", text: A, ops: [add("DEC-00011")] }, { path: "b", text: B0, ops: [add("DEC-00012", { area: "B", topic: "b" })] }]);
+  assert.deepEqual(res.renumbered, {});
+  assert.deepEqual(res.files.map((f) => f.data.rows[f.data.rows.length - 1].code), ["DEC-00011", "DEC-00012"]);
+});
+
+test("rebaseAll: a file that does not parse is an error of that file only; its codes stay taken", () => {
+  const A = D.serialize(table([row("DEC-00001")]));
+  const res = D.rebaseAll([{ path: "bad", text: "{ \"rows\": [ {\"code\":\"DEC-00002\"} ", ops: [add("DEC-00003")] }, { path: "a", text: A, ops: [add("DEC-00002")] }]);
+  assert.ok(res.files[0].error);
+  assert.deepEqual(res.files[1].renumbered, { "DEC-00002": "DEC-00004" });
+  assert.throws(() => D.rebase("not json", []));
+});
+
+test("renumberText swaps each code of the map", () => {
+  assert.equal(D.renumberText("DEC-00011 and DEC-00012, DEC-00011", { "DEC-00011": "DEC-00013" }), "DEC-00013 and DEC-00012, DEC-00013");
 });
