@@ -580,3 +580,37 @@ test("an area with no topics is flat: add and move take an empty topic, an area 
   d.rows.push(row("DEC-00009", { area: "F", topic: "odd" }));
   assert.equal(D.sections(d)[1].flat, false);
 });
+
+const found = (rows, q, limit) => D.search(rows, q, limit).map((r) => r.code);
+const searchRows = [
+  row("DEC-00014", { title: "Red door", description: "Opens at night" }),
+  row("DEC-00140", { title: "Blue lamp", description: "A red glow" }),
+  row("DEC-00141", { title: "The red lamp" }),
+  row("DEC-01400", { title: "Lamp red", description: "" }),
+  row("DEC-00002", { title: "Window", description: "Lamp and red curtain" })
+];
+
+test("search: digits or a code match the code; the exact code first, then the order of the rows", () => {
+  for (const q of ["140", "dec-140", "dec140", " Dec-140 "]) assert.deepEqual(found(searchRows, q), ["DEC-00140", "DEC-01400"], q);
+  for (const q of ["00140", "DEC-00140", "dec-00140"]) assert.deepEqual(found(searchRows, q), ["DEC-00140"], q);
+  assert.deepEqual(found(searchRows, "14"), ["DEC-00014", "DEC-00140", "DEC-00141", "DEC-01400"]);
+  assert.deepEqual(found(searchRows, "DEC-001"), ["DEC-00014", "DEC-00140", "DEC-00141"]);
+  assert.deepEqual(found(searchRows, "dec-0014"), ["DEC-00014", "DEC-00140", "DEC-00141"]);
+  assert.deepEqual(found(searchRows, "2"), ["DEC-00002"]);
+  assert.deepEqual(found(searchRows, "999"), []);
+});
+
+test("search: every word in the title or the description, case-insensitive; best class first", () => {
+  // title starts with the query, then all words in the title, then words found in the description
+  assert.deepEqual(found(searchRows, "RED"), ["DEC-00014", "DEC-00141", "DEC-01400", "DEC-00140", "DEC-00002"]);
+  assert.deepEqual(found(searchRows, "lamp red"), ["DEC-01400", "DEC-00141", "DEC-00140", "DEC-00002"]);
+  assert.deepEqual(found(searchRows, "red night"), ["DEC-00014"]);
+  assert.deepEqual(found(searchRows, "red purple"), []);
+});
+
+test("search: an empty query gives the first rows; the limit cuts the list", () => {
+  assert.deepEqual(found(searchRows, "", 2), ["DEC-00014", "DEC-00140"]);
+  assert.deepEqual(found(searchRows, "  "), searchRows.map((r) => r.code));
+  assert.deepEqual(found(searchRows, "red", 2), ["DEC-00014", "DEC-00141"]);
+  assert.deepEqual(found(searchRows, "1", 0), []);
+});

@@ -16,7 +16,7 @@
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
   const NEW_BOARD = JSON.stringify({ type: "excalidraw", version: 2, source: "design", elements: [], appState: { viewBackgroundColor: "#ffffff", gridSize: null }, files: {} }, null, 2) + "\n";
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, mark: null, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, decFail: [], focus: null, redraw: null, wantAdd: null };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, mark: null, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, decFail: [], focus: null, redraw: null, wantAdd: null, dialogDone: null };
   const citeCache = new Map();
   let FOLDS = null;
   const swReady = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready) : Promise.reject(new Error("This browser has no service worker."));
@@ -42,6 +42,7 @@
   function kindOf(p) {
     if (isDecisions(p)) return "decisions";
     if (name(p) === "index.html" && folderOf(p)) return "live";
+    if (name(p) === "GLOSSARY.md") return "glossary";
     const e = ext(p);
     if (e === "md") return "page";
     if (e === "excalidraw") return "board";
@@ -258,13 +259,16 @@
     return "<div class=\"diff\">" + rows.join("") + "</div>";
   }
 
+  // S.dialogDone: called once when the dialog closes or another dialog takes its place.
+  function dialogGone() { const f = S.dialogDone; S.dialogDone = null; if (f) f(); }
   function openDialog(title, html) {
+    dialogGone();
     $("#dialogTitle").textContent = title;
     $("#dialogBody").innerHTML = html;
     $("#dialog").hidden = false;
     return $("#dialogBody");
   }
-  function closeDialog() { $("#dialog").hidden = true; $("#dialogBody").innerHTML = ""; }
+  function closeDialog() { dialogGone(); $("#dialog").hidden = true; $("#dialogBody").innerHTML = ""; }
 
   // A decisions draft cannot be saved while a decisions file could not be read: the taken codes would be incomplete.
   // The same while the last save is not settled: its ops must not go a second time.
@@ -539,6 +543,10 @@
       const n = g && g.data ? Decisions.attention(Decisions.views(g.data)) : 0;
       el.textContent = n ? String(n) : "";
     });
+    document.querySelectorAll("#files [data-rows]").forEach((el) => {
+      const g = games.find((x) => x.game === el.getAttribute("data-rows"));
+      el.textContent = g && g.data ? String(Decisions.views(g.data).length) : "";
+    });
   }
 
   function decOptions(p) {
@@ -614,7 +622,8 @@
   }
 
   function folds() {
-    if (!FOLDS) { try { FOLDS = JSON.parse(localStorage.getItem("design.folds." + C.repo) || "{}") || {}; } catch (e) { FOLDS = {}; } }
+    // folds2: the states that the version with open folds stored stay unread.
+    if (!FOLDS) { try { FOLDS = JSON.parse(localStorage.getItem("design.folds2." + C.repo) || "{}") || {}; } catch (e) { FOLDS = {}; } }
     return FOLDS;
   }
   function fold(key, summary, inner, open, cls) {
@@ -624,16 +633,33 @@
   function plus(kind, where, label) {
     return "<button type=\"button\" class=\"plus\" data-new=\"" + kind + "\" data-where=\"" + esc(where) + "\" aria-label=\"" + esc(label) + "\" title=\"" + esc(label) + "\">+</button>";
   }
+  function total(n, title) { return "<span class=\"total\"" + (title ? " title=\"" + esc(title) + "\"" : "") + ">" + n + "</span>"; }
+  // The expand all / collapse all button of the folds in scope (a selector). The fold "games" stays open.
+  function allButton(scope) { return "<button type=\"button\" class=\"allfolds\" data-all=\"" + esc(scope) + "\"></button>"; }
+  function foldsIn(scope) { const el = $(scope); return el ? [...el.querySelectorAll("details.fold")].filter((d) => d.getAttribute("data-fold") !== "games") : []; }
+  function syncAll() {
+    document.querySelectorAll("[data-all]").forEach((b) => {
+      const list = foldsIn(b.getAttribute("data-all")), open = list.length > 0 && list.every((d) => d.open);
+      b.textContent = open ? "⊟" : "⊞";
+      b.title = open ? "Collapse all" : "Expand all";
+      b.setAttribute("aria-label", b.title);
+      b.setAttribute("data-open", open ? "1" : "");
+    });
+  }
 
   function renderFiles() {
     const paths = allPaths().filter(visible);
     const liveFolders = liveFoldersOf(paths);
     const inLive = (p) => liveFolders.find((f) => p.startsWith(f));
     const games = paths.filter(isDecisions).map(gameOf);
-    const link = (p, label, cls) => "<a href=\"#/" + esc(p) + "\" data-path=\"" + esc(p) + "\" class=\"" + (cls || "") + " k-" + kindOf(p) + "\">" + esc(label) + "</a>";
-    const live = (f, label) => {
-      const inner = paths.filter((p) => p.startsWith(f) && p !== f + "index.html");
-      return link(f + "index.html", label, "livedoc") + fold("f:" + f, "Files", inner.map((p) => link(p, p.slice(f.length))).join(""), false, "inner");
+    // The glossary of a game: the GLOSSARY.md with the shortest path. The fold of a live folder does not list it again.
+    const glosses = games.map((g) => paths.filter((p) => p.startsWith(g + "/") && name(p) === "GLOSSARY.md").sort((a, b) => a.length - b.length || (a < b ? -1 : 1))[0]);
+    const link = (p, label, cls) => "<a href=\"#/" + esc(p) + "\" data-path=\"" + esc(p) + "\" class=\"" + (cls || "") + " k-" + kindOf(p) + "\" title=\"" + esc(p) + "\">" + esc(label) + "</a>";
+    const label = (s) => "<span class=\"label\" title=\"" + esc(s) + "\">" + esc(s) + "</span>";
+    // A live folder: its label opens the live view; inside, its other files.
+    const live = (f, name) => {
+      const inner = paths.filter((p) => p.startsWith(f) && p !== f + "index.html" && !glosses.includes(p));
+      return fold("w:" + f, link(f + "index.html", name, "livedoc") + total(inner.length + 1), inner.map((p) => link(p, p.slice(f.length))).join(""), false);
     };
     const tree = (list, prefix) => {
       const files = [], dirs = new Map();
@@ -646,14 +672,14 @@
       });
       let html = files.map((p) => link(p, name(p).replace(/\.(md|excalidraw)$/, ""))).join("");
       [...dirs.keys()].sort().forEach((d) => {
-        const label = d.slice(prefix.length).replace(/\/$/, "");
-        html += liveFolders.includes(d) ? live(d, label) : fold("t:" + d, "<span class=\"label\">" + esc(label) + "</span>", tree(dirs.get(d), d), true);
+        const dir = d.slice(prefix.length).replace(/\/$/, "");
+        html += liveFolders.includes(d) ? live(d, dir) : fold("t:" + d, label(dir) + total(dirs.get(d).length), tree(dirs.get(d), d), false);
       });
       return html;
     };
     let html = "";
     if (games.length) {
-      html += fold("games", "<span class=\"label\">Games</span>" + plus("game", "", "New game"), games.map((g) => {
+      html += fold("games", "<span class=\"label\">Games</span>" + plus("game", "", "New game") + "<span class=\"grow\"></span>" + allButton("#files"), games.map((g) => {
         const base = g + "/";
         const boards = [], pages = [], other = [];
         paths.forEach((p) => {
@@ -663,13 +689,15 @@
           else other.push(p);
         });
         const lives = liveFolders.filter((f) => f.startsWith(base));
-        const count = "<span class=\"count\" data-count=\"" + esc(g) + "\"></span>";
-        let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + count + plus("decision", base + "decisions.json", "New decision") + "</div>";
-        inner += fold("b:" + g, "<span class=\"label\">Boards</span>" + plus("board", base + "boards/", "New board"), tree(boards, base + "boards/"), true);
-        inner += fold("p:" + g, "<span class=\"label\">Pages</span>" + plus("page", base + "pages/", "New page"), pages.filter((p) => !p.startsWith(base + "pages/")).map((p) => link(p, name(p).replace(/\.md$/, ""))).join("") + tree(pages.filter((p) => p.startsWith(base + "pages/")), base + "pages/"), true);
-        if (lives.length) inner += fold("w:" + g, "<span class=\"label\">Workbench</span>", lives.map((f) => live(f, f.slice(base.length).replace(/\/$/, ""))).join(""), true);
-        if (other.length) inner += fold("o:" + g, "<span class=\"label\">Files</span>", tree(other, base), false);
-        return fold("g:" + g, "<span class=\"label\">" + esc(capital(g)) + "</span>" + count, inner, true, "game");
+        const count = "<span class=\"count\" data-count=\"" + esc(g) + "\" title=\"Need attention\"></span>";
+        const gloss = glosses[games.indexOf(g)];
+        let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + "<span class=\"total\" data-rows=\"" + esc(g) + "\" title=\"Rows\"></span>" + count + plus("decision", base + "decisions.json", "New decision") + "</div>";
+        if (gloss) inner += link(gloss, "Glossary", "gloss");
+        inner += lives.map((f) => live(f, capital(f.slice(base.length).replace(/\/$/, "")))).join("");
+        inner += fold("b:" + g, label("Boards") + total(boards.length) + plus("board", base + "boards/", "New board"), tree(boards, base + "boards/"), false);
+        inner += fold("p:" + g, label("Pages") + total(pages.length) + plus("page", base + "pages/", "New page"), pages.filter((p) => !p.startsWith(base + "pages/")).map((p) => link(p, name(p).replace(/\.md$/, ""))).join("") + tree(pages.filter((p) => p.startsWith(base + "pages/")), base + "pages/"), false);
+        if (other.length) inner += fold("o:" + g, label("Files") + total(other.length), tree(other, base), false);
+        return fold("g:" + g, label(capital(g)) + total(paths.filter((p) => p.startsWith(base)).length, "Files") + count, inner, false, "game");
       }).join(""), true, "games");
     }
     html += tree(paths.filter((p) => !games.includes(gameOf(p))), "");
@@ -677,11 +705,19 @@
     $("#newPage").parentNode.hidden = games.length > 0;
     refreshDecisions();
     markCurrent();
+    syncAll();
     refreshSave();
   }
 
+  // The link of the open file is marked, and the folds on its path open. A glossary: only its Glossary row.
   function markCurrent() {
-    document.querySelectorAll("#files a[data-path]").forEach((a) => a.classList.toggle("on", a.getAttribute("data-path") === S.path));
+    const all = [...document.querySelectorAll("#files a[data-path]")];
+    const gloss = all.some((a) => a.classList.contains("gloss") && a.getAttribute("data-path") === S.path);
+    all.forEach((a) => {
+      const on = a.getAttribute("data-path") === S.path && (!gloss || a.classList.contains("gloss"));
+      a.classList.toggle("on", on);
+      if (on) for (let el = a.parentNode; el && el.id !== "files"; el = el.parentNode) if (el.tagName === "DETAILS") el.open = true;
+    });
   }
 
   function setTools(html) {
@@ -736,6 +772,7 @@
       if (k === "decisions") await viewDecisions(p, main);
       else if (k === "live") await viewLive(p, main);
       else if (k === "page") await viewPage(p, main);
+      else if (k === "glossary") await viewGlossary(p, main);
       else if (k === "board") await viewBoard(p, main);
       else if (k === "image") await viewImage(p, main);
       else await viewText(p, main);
@@ -744,8 +781,43 @@
     }
   }
 
+  // Returns one mark for each top-level block: { m, start, end }. m is a hidden empty <i> just before the block, start
+  // and end its source lines. The marks come in as block tokens before the sanitizer; the nonce tells them from the
+  // same markup in the text. A mark points at the block by position, so a block that a diagram replaces keeps its mark.
   function renderMarkdown(text, p, into) {
-    into.innerHTML = DOMPurify.sanitize(marked.parse(text || "", { gfm: true }));
+    const src = text || "";
+    const nonce = "m" + Math.random().toString(36).slice(2);
+    const tokens = marked.lexer(src, { gfm: true });
+    const blocks = [];
+    let at = 0, line = 0;
+    tokens.forEach((tok) => {
+      const k = tok.type === "space" || !tok.raw ? -1 : src.indexOf(tok.raw, at);
+      if (k >= 0) {
+        line += newlines(src, at, k);
+        const body = tok.raw.replace(/\n+$/, "");
+        blocks.push({ type: "html", block: true, pre: false, raw: "", text: "<i data-src=\"" + nonce + " " + line + " " + (line + newlines(body, 0, body.length)) + "\"></i>" });
+        at = k;
+      }
+      blocks.push(tok);
+    });
+    blocks.links = tokens.links;
+    into.innerHTML = DOMPurify.sanitize(marked.parser(blocks, { gfm: true }));
+    const marks = [];
+    into.querySelectorAll("i[data-src]").forEach((m) => {
+      const v = m.getAttribute("data-src").split(" ");
+      if (v[0] !== nonce) return;
+      if (m.parentNode !== into) { m.remove(); return; }
+      m.removeAttribute("data-src");
+      m.hidden = true;
+      marks.push({ m, start: Number(v[1]), end: Number(v[2]) });
+    });
+    // Colours of a fenced block: from the text of the sanitized code element; highlight() escapes all of it.
+    into.querySelectorAll("pre > code[class*=\"language-\"]").forEach((code) => {
+      const lang = FENCE_LANG.get((/language-(\S+)/.exec(code.className) || ["", ""])[1].toLowerCase());
+      if (!lang) return;
+      code.innerHTML = Syntax.highlight(code.textContent, lang);
+      code.parentNode.classList.add("syntax", "rich");
+    });
     into.querySelectorAll("a[href]").forEach((a) => {
       const href = a.getAttribute("href");
       if (/^[a-z]+:/i.test(href) || href.startsWith("//")) { a.target = "_blank"; a.rel = "noopener"; return; }
@@ -764,6 +836,7 @@
     decChips(into);
     const diagrams = [...into.querySelectorAll("pre > code.language-mermaid")];
     if (diagrams.length) drawDiagrams(diagrams, into);
+    return marks;
   }
 
   function decHref(code) {
@@ -807,6 +880,203 @@
     return bytesOf(S.files.get(p).sha);
   }
 
+  const FENCE_LANG = new Map([["js", "js"], ["javascript", "js"], ["json", "json"], ["html", "html"], ["css", "css"], ["md", "md"], ["markdown", "md"]]);
+  function newlines(s, from, to) {
+    let n = 0;
+    for (let i = s.indexOf("\n", from); i >= 0 && i < to; i = s.indexOf("\n", i + 1)) n++;
+    return n;
+  }
+
+  // The styles that place the characters of a textarea. The colour layer and the mirror take them; the first 14 are
+  // the ones the guard compares.
+  const TEXT_METRICS = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "lineHeight", "letterSpacing", "wordSpacing", "textIndent", "textTransform", "tabSize", "whiteSpace", "overflowWrap", "wordBreak",
+    "direction", "paddingTop", "paddingBottom", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"];
+  // --text-inset (syntax.css): the inset that iOS Safari adds at the left and right of the text of a textarea.
+  // A line height in px goes to a multiple of 1/64 px on both: Chrome rounds 20.15px down in a textarea, to the
+  // nearest in a <pre>, and the lines drift apart by 1 px each 60 lines.
+  function copyMetrics(ta, to) {
+    const lh = getComputedStyle(ta).lineHeight;
+    if (/px$/.test(lh)) ta.style.lineHeight = Math.round(parseFloat(lh) * 64) / 64 + "px";
+    const a = getComputedStyle(ta);
+    const inset = parseFloat(getComputedStyle(to).getPropertyValue("--text-inset")) || 0;
+    TEXT_METRICS.forEach((k) => { to.style[k] = a[k]; });
+    to.style.paddingLeft = parseFloat(a.paddingLeft) + inset + "px";
+    to.style.paddingRight = parseFloat(a.paddingRight) + inset + "px";
+  }
+  // The box of the textarea without its scrollbars, at the place of the textarea.
+  function coverText(ta, to) {
+    const a = getComputedStyle(ta);
+    to.style.left = ta.offsetLeft + "px";
+    to.style.top = ta.offsetTop + "px";
+    to.style.width = ta.clientWidth + parseFloat(a.borderLeftWidth) + parseFloat(a.borderRightWidth) + "px";
+    to.style.height = ta.clientHeight + parseFloat(a.borderTopWidth) + parseFloat(a.borderBottomWidth) + "px";
+  }
+
+  // Syntax colours in an editor. The textarea stays the control, its text transparent over a <pre> with the same text,
+  // metrics and box that follows its scroll. One draw per frame; after a draw over 30 ms, the next draw waits for a
+  // pause in typing and the plain text shows in between; a draw after typing over 250 ms turns the colours off.
+  // A layer that does not agree with the textarea turns off. Off stays off until the file opens again.
+  function colorEditor(ta, lang) {
+    const box = document.createElement("div");
+    box.className = "hl on";
+    ta.replaceWith(box);
+    const layer = document.createElement("pre");
+    layer.className = "hl-layer syntax";
+    layer.setAttribute("aria-hidden", "true");
+    box.append(layer, ta);
+    const nowrap = ta.getAttribute("wrap") === "off";
+    let frame = 0, pause = 0, slow = false, typed = false, on = true;
+    function follow() { layer.scrollTop = ta.scrollTop; layer.scrollLeft = ta.scrollLeft; }
+    function agrees() {
+      if (!ta.clientHeight) return true;
+      const a = getComputedStyle(ta), b = getComputedStyle(layer);
+      if (TEXT_METRICS.slice(0, 14).some((k) => a[k] !== b[k])) return false;
+      if (Math.abs(layer.scrollHeight - ta.scrollHeight) > 1) return false;
+      // Chrome leaves the right padding out of the scrollWidth of a textarea, not of a <pre>.
+      const w = layer.scrollWidth, pr = parseFloat(b.paddingRight);
+      return !nowrap || Math.abs(w - ta.scrollWidth) <= 1 || Math.abs(w - pr - ta.scrollWidth) <= 1;
+    }
+    function off() { on = false; clearTimeout(pause); box.classList.remove("on", "wait"); layer.textContent = ""; }
+    // Chrome gives each run of text between two tags a width in 1/64 px: at each colour span the layer would drift
+    // from the one text of the textarea by up to 1/64 px. A letter spacing that makes the advance of a character a
+    // multiple of 1/64 px keeps them together; both get it (at most 1/64 px for each character).
+    function snapAdvance() {
+      ta.style.letterSpacing = "";
+      copyMetrics(ta, layer);
+      layer.style.whiteSpace = "pre";
+      layer.textContent = "0".repeat(640);
+      const r = document.createRange();
+      r.selectNodeContents(layer);
+      const adv = r.getBoundingClientRect().width / 640;
+      if (adv > 0) {
+        const ls = parseFloat(getComputedStyle(ta).letterSpacing) || 0;
+        ta.style.letterSpacing = ls + Math.ceil(adv * 64 - 1e-6) / 64 - adv + "px";
+      }
+      copyMetrics(ta, layer);
+    }
+    function fit() {
+      if (!on) return;
+      snapAdvance();
+      layer.innerHTML = Syntax.highlight(ta.value, lang) + "<br>";
+      coverText(ta, layer);
+      follow();
+      if (!box.classList.contains("wait") && !agrees()) off();
+    }
+    function draw() {
+      frame = 0;
+      if (!on) return;
+      const t0 = performance.now();
+      layer.innerHTML = Syntax.highlight(ta.value, lang) + "<br>";
+      coverText(ta, layer);
+      follow();
+      box.classList.remove("wait");
+      if (!agrees()) off();
+      const ms = performance.now() - t0;
+      slow = ms > 30;
+      if (typed && ms > 250) off();
+    }
+    function schedule() {
+      if (!on) return;
+      typed = true;
+      if (slow) {
+        box.classList.add("wait");
+        clearTimeout(pause);
+        pause = setTimeout(() => { if (!frame) frame = requestAnimationFrame(draw); }, 300);
+      } else if (!frame) frame = requestAnimationFrame(draw);
+    }
+    ta.addEventListener("input", schedule);
+    ta.addEventListener("scroll", follow);
+    if (window.ResizeObserver) new ResizeObserver(fit).observe(ta);
+    else window.addEventListener("resize", fit);
+    snapAdvance();
+    draw();
+    slow = false; // the first draw also lays out the page: only draws after typing count
+  }
+
+  // Side by side edit mode: the editor and the page scroll together, by content. An anchor pairs the top of the first
+  // source line of a block in the editor with the top of the block in the page; between two anchors in proportion; the
+  // two ends pair. Lines are measured in a mirror of the textarea (cached until input or resize), blocks at scroll time.
+  // The side that scrolls leads; the scroll event that a sync causes on the other side is ignored.
+  function scrollTogether(page, ta, view) {
+    let marks = [], isMark = new Set(), lineTops = null, lock = null;
+    const mirror = document.createElement("div");
+    mirror.className = "hl-mirror";
+    page.appendChild(mirror);
+    function sideBySide() {
+      return page.classList.contains("editing") && ta.offsetParent && view.offsetParent && view.getBoundingClientRect().left >= ta.getBoundingClientRect().right - 2;
+    }
+    // Editor y of the top of each start line, from scroll top 0.
+    function tops() {
+      if (lineTops) return lineTops;
+      copyMetrics(ta, mirror);
+      coverText(ta, mirror);
+      const text = ta.value, lines = [...new Set(marks.map((k) => k.start))].sort((a, b) => a - b);
+      const spans = [];
+      let line = 0, pos = 0, from = 0;
+      const head = document.createElement("span");
+      mirror.appendChild(head);
+      lines.forEach((l) => {
+        while (line < l && pos >= 0) { pos = text.indexOf("\n", pos); if (pos >= 0) { pos++; line++; } }
+        if (pos < 0) return;
+        mirror.append(text.slice(from, pos));
+        const s = document.createElement("span");
+        mirror.appendChild(s);
+        spans.push([l, s]);
+        from = pos;
+      });
+      mirror.append(text.slice(from));
+      mirror.style.display = "block";
+      const pad = parseFloat(getComputedStyle(ta).paddingTop), y0 = head.getBoundingClientRect().top;
+      lineTops = new Map(spans.map(([l, s]) => [l, pad + s.getBoundingClientRect().top - y0]));
+      mirror.style.display = "";
+      mirror.textContent = "";
+      return lineTops;
+    }
+    function anchors() {
+      const lt = tops(), vr = view.getBoundingClientRect();
+      const maxE = ta.scrollHeight - ta.clientHeight, maxP = view.scrollHeight - view.clientHeight;
+      const list = [[0, 0]];
+      marks.forEach((k) => {
+        const el = k.m.nextElementSibling;
+        if (!el || isMark.has(el) || !lt.has(k.start)) return;
+        const e = lt.get(k.start), p = el.getBoundingClientRect().top - vr.top - view.clientTop + view.scrollTop;
+        const last = list[list.length - 1];
+        if (e > last[0] && p > last[1] && e < maxE && p < maxP) list.push([e, p]);
+      });
+      list.push([maxE, maxP]);
+      return list;
+    }
+    // Scroll dst to the place of src; i = 0 when the editor leads.
+    function sync(src, dst, i) {
+      if (!sideBySide()) return;
+      const list = anchors(), x = src.scrollTop;
+      let k = 1;
+      while (k < list.length - 1 && list[k][i] < x) k++;
+      const a = list[k - 1], b = list[k];
+      const y = b[i] > a[i] ? a[1 - i] + (Math.min(x, b[i]) - a[i]) / (b[i] - a[i]) * (b[1 - i] - a[1 - i]) : b[1 - i];
+      const before = dst.scrollTop;
+      dst.scrollTop = y;
+      lock = Math.abs(dst.scrollTop - before) >= 0.5 ? { el: dst, top: dst.scrollTop } : null;
+    }
+    function onScroll(src, dst, i) {
+      if (lock && lock.el === src) {
+        const own = Math.abs(src.scrollTop - lock.top) < 1;
+        lock = null;
+        if (own) return;
+      }
+      sync(src, dst, i);
+    }
+    ta.addEventListener("scroll", () => onScroll(ta, view, 0));
+    view.addEventListener("scroll", () => onScroll(view, ta, 1));
+    ta.addEventListener("input", () => { lineTops = null; });
+    if (window.ResizeObserver) new ResizeObserver(() => { lineTops = null; }).observe(ta);
+    else window.addEventListener("resize", () => { lineTops = null; });
+    return {
+      marks(m) { marks = m; isMark = new Set(m.map((k) => k.m)); lineTops = null; },
+      fromEditor() { sync(ta, view, 0); }
+    };
+  }
+
   async function viewPage(p, main) {
     const text = await currentText(p);
     if (S.path !== p) return;
@@ -815,22 +1085,38 @@
     main.innerHTML = "<div class=\"page\"><textarea class=\"editor\" spellcheck=\"true\"></textarea><article class=\"md\"></article></div>";
     const page = $(".page", main), ta = $("textarea", main), view = $("article", main);
     ta.value = text || "";
-    renderMarkdown(ta.value, p, view);
+    colorEditor(ta, "md");
+    const together = scrollTogether(page, ta, view);
+    together.marks(renderMarkdown(ta.value, p, view));
     const t = fileTools(p);
-    t.insertAdjacentHTML("afterbegin", "<button type=\"button\" class=\"ghost\" id=\"mode\"></button>");
-    const modeBtn = $("#mode", t);
+    t.insertAdjacentHTML("afterbegin", "<button type=\"button\" class=\"ghost\" id=\"mode\"></button><button type=\"button\" class=\"ghost\" id=\"decLink\">+ Decision link</button>");
+    const modeBtn = $("#mode", t), linkBtn = $("#decLink", t);
     function setMode(m) {
       mode = m;
       page.classList.toggle("editing", m === "edit");
       modeBtn.textContent = m === "edit" ? "Done" : "Edit";
+      linkBtn.hidden = m !== "edit";
       keep("design.pageMode", m);
     }
     modeBtn.addEventListener("click", () => setMode(mode === "edit" ? "read" : "edit"));
     setMode(mode);
+    // The code goes in at the caret as typed text: one input event, the undo stack of the textarea.
+    linkBtn.addEventListener("click", async () => {
+      const from = ta.selectionStart, to = ta.selectionEnd;
+      const codes = await window.DesignApp.pickDecisions({ title: "Decision link", multiple: false });
+      if (!codes || !codes.length || S.path !== p) return;
+      const s = (from === 0 || /[ \t\n]/.test(ta.value.charAt(from - 1)) ? "" : " ") + codes[0];
+      ta.focus();
+      ta.setSelectionRange(from, to);
+      if (!document.execCommand("insertText", false, s)) {
+        ta.setRangeText(s, from, to, "end");
+        ta.dispatchEvent(new Event("input"));
+      }
+    });
     let timer = 0;
     ta.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = setTimeout(() => { setDraft(p, ta.value); renderMarkdown(ta.value, p, view); }, 250);
+      timer = setTimeout(() => { setDraft(p, ta.value); together.marks(renderMarkdown(ta.value, p, view)); together.fromEditor(); }, 250);
     });
     S.cleanup = () => { clearTimeout(timer); if (ta.value !== (text || "")) setDraft(p, ta.value); };
   }
@@ -841,6 +1127,8 @@
     main.innerHTML = "<div class=\"page editing code\"><textarea class=\"editor mono\" spellcheck=\"false\" wrap=\"off\"></textarea></div>";
     const ta = $("textarea", main);
     ta.value = text || "";
+    const lang = Syntax.langOf(p);
+    if (lang) colorEditor(ta, lang);
     fileTools(p);
     let timer = 0;
     ta.addEventListener("input", () => {
@@ -865,7 +1153,6 @@
     return href ? "<a class=\"dec-link\" href=\"" + esc(href) + "\">" + esc(code) + "</a>" : "<span class=\"dec-unknown\" title=\"Unknown decision\">" + esc(code) + "</span>";
   }
   function decText(text) { return esc(text).replace(/DEC-\d{5}/g, (c) => decLink(c)); }
-  function splitCodes(s) { return String(s).split(/[\s,;]+/).filter(Boolean); }
   function field(f, n) { const el = f.elements.namedItem(n); return el ? el.value : null; }
 
   function reviewLink(v) {
@@ -879,11 +1166,11 @@
     return "<a href=\"#/" + esc(f && ext(p) !== "md" ? f + "index.html" : p) + "\">" + esc(p) + "</a>";
   }
 
-  // Code -> pages (markdown, and HTML/JS of live docs) whose text holds it. Blobs are cached by sha.
+  // Code -> pages (markdown, boards, and HTML/JS of live docs) whose text holds it. Blobs are cached by sha.
   async function citations() {
     const all = allPaths();
     const lives = liveFoldersOf(all);
-    const list = all.filter((p) => visible(p) && !isDecisions(p) && (ext(p) === "md" || (/^(html?|m?js)$/.test(ext(p)) && lives.some((f) => p.startsWith(f)))));
+    const list = all.filter((p) => visible(p) && !isDecisions(p) && (ext(p) === "md" || ext(p) === "excalidraw" || (/^(html?|m?js)$/.test(ext(p)) && lives.some((f) => p.startsWith(f)))));
     const map = new Map();
     let i = 0;
     const worker = async () => {
@@ -933,7 +1220,7 @@
       if (S.wantAdd === p) S.wantAdd = null;
       $("#fileHistory", setTools("<button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>")).addEventListener("click", () => showFileHistory(p));
       main.innerHTML = "<div class=\"decs\"><div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2></div><p class=\"error\">This file does not parse: " + esc(err.message) + "</p>" +
-        "<p class=\"hint\">The table cannot show it and takes no change until the file is fixed.</p><details class=\"change\"><summary>Text of the file</summary><pre class=\"mono\">" + esc(text) + "</pre></details></div>";
+        "<p class=\"hint\">The table cannot show it and takes no change until the file is fixed.</p><details class=\"change\"><summary>Text of the file</summary><pre class=\"mono syntax rich\">" + Syntax.highlight(text, Syntax.langOf(p)) + "</pre></details></div>";
       return;
     }
     const t = setTools("<button type=\"button\" class=\"ghost\" id=\"addDec\">+ Decision</button><button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>");
@@ -974,22 +1261,30 @@
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(r.code) + "\"><span class=\"hint\">...</span></td></tr>";
     };
     const thead = "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
+    const counts = (rows) => total(rows.length, "Rows") + (Decisions.attention(rows) ? "<span class=\"count\" title=\"Need attention\">" + Decisions.attention(rows) + "</span>" : "");
+    const table = (rows) => "<table class=\"dec-table\">" + thead + "<tbody>" + rows.map(rowHtml).join("") + "</tbody></table>";
     const draw = (focus) => {
       const g = S.dec.games.find((x) => x.path === p);
       if (!g || !g.data) return;
       data = g.data;
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
       const secs = Decisions.sections(data);
-      const n = Decisions.attention(Decisions.views(data));
       const bad = Decisions.unreadable(data);
-      box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + (n ? "<span class=\"count\" title=\"Need attention\">" + n + "</span>" : "") +
-        (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") + "</div>" +
+      box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + counts(Decisions.views(data)) +
+        (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") +
+        "<span class=\"grow\"></span>" + pickHtml("search") + allButton(".decs") + "</div>" +
         (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable rows</span><span class=\"count\">" + bad.length + "</span>",
           bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable row</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
-          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + (s.attention ? "<span class=\"count\">" + s.attention + "</span>" : ""),
-          s.topics.map((tp) => (s.flat ? "" : "<h3 class=\"dec-topic\">" + esc(tp.topic || "No topic") + "</h3>") + "<table class=\"dec-table\">" + thead + "<tbody>" + tp.rows.map(rowHtml).join("") + "</tbody></table>").join("") || "<p class=\"hint\">No rows.</p>",
-          true, "dec-area")).join("") : "<p class=\"empty\">No decisions yet.</p>");
+          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts([].concat(...s.topics.map((tp) => tp.rows))),
+          (s.flat ? s.topics.map((tp) => table(tp.rows)).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
+            "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(tp.rows), table(tp.rows), false, "dec-topic")).join("")) || "<p class=\"hint\">No rows.</p>",
+          false, "dec-area")).join("") : "<p class=\"empty\">No decisions yet.</p>");
+      const search = $("[data-pick=search]", box);
+      $("input", search).placeholder = "Search: code or words";
+      $("input", search).setAttribute("aria-label", "Search the decisions");
+      wirePick(search, () => fileRows(p), [], (code) => { $("input", search).value = ""; $("input", search).blur(); S.focus = code; focusDecision(code); });
+      syncAll();
       fillCites();
       if (focus) focusDecision(focus);
     };
@@ -1001,12 +1296,12 @@
       const row = Decisions.views(data).find((r) => r.code === b.closest("tr").getAttribute("data-code"));
       if (!row) return;
       const act = b.getAttribute("data-act");
-      if (act === "status") statusDialog(p, row, data);
+      if (act === "status") statusMenu(p, row, data, b);
       else if (act === "links") linksDialog(p, row);
       else if (act === "move") moveDialog(p, row, data);
     });
     S.redraw = draw;
-    S.cleanup = () => { S.redraw = null; };
+    S.cleanup = () => { S.redraw = null; closeMenu(); };
     draw(S.focus);
     citations().then((m) => {
       cites = m;
@@ -1017,6 +1312,179 @@
       if (tr && top >= main.getBoundingClientRect().top && top < main.getBoundingClientRect().bottom) main.scrollTop += tr.getBoundingClientRect().top - top;
     });
     if (S.wantAdd === p) { S.wantAdd = null; addDecision(p); }
+  }
+
+  const NOTEPAD = "<svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" aria-hidden=\"true\"><path d=\"M3.5 1.5h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1ZM5.5 5h5M5.5 8h5M5.5 11h3\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\"/></svg>";
+  function pluralOf(s) { return /[^aeiou]y$/.test(s) ? s.slice(0, -1) + "ies" : /(s|x|sh|ch)$/.test(s) ? s + "es" : s + "s"; }
+  // The Markdown of one glossary piece: **bold** (a term of the glossary: a link to its row) and `code`; the rest is text.
+  function glossInline(text, find) {
+    return String(text).split(/(\*\*[^*]+?\*\*|`[^`]+`)/).map((part, i) => {
+      if (!(i % 2)) return esc(part);
+      if (part[0] === "`") return "<code>" + esc(part.slice(1, -1)) + "</code>";
+      const w = part.slice(2, -2), t = find(w);
+      return t ? "<a class=\"g-word\" href=\"#\" data-word=\"" + t.line + "\">" + esc(w) + "</a>" : "<b>" + esc(w) + "</b>";
+    }).join("");
+  }
+
+  // A GLOSSARY.md as tables (Glossary.parse). Edit on: a tap on a piece opens its source in its place; Apply runs the
+  // edit of glossary.js (only the lines of that piece change) into the draft. Each draw reads currentText.
+  async function viewGlossary(p, main) {
+    const t = setTools("<button type=\"button\" class=\"ghost\" id=\"glossEdit\" aria-pressed=\"false\">Edit</button><button type=\"button\" class=\"ghost\" id=\"glossSource\">Source</button><button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>");
+    main.innerHTML = "<div class=\"glossary\"></div>";
+    const box = $(".glossary", main);
+    let text = null, model = null, editing = false, tip = null;
+    const terms = new Map(), items = new Map(), secs = new Map(), forms = new Map();
+    const find = (w) => forms.get(w.toLowerCase()) || null;
+    const cell = (tag, cls, field, label, html) => "<" + tag + " class=\"" + cls + "\" data-edit=\"" + field + "\"" + (label ? " data-label=\"" + label + "\"" : "") + ">" + html + "</" + tag + ">";
+    const termRow = (x) => "<tr data-at=\"" + x.line + "\">" +
+      cell("td", "g-term", "name", "", esc(x.name)) +
+      cell("td", "g-def", "definition", "Definition", glossInline(x.definition, find)) +
+      cell("td", "g-avoid", "avoid", "Avoid", glossInline(x.avoid, find)) +
+      cell("td", "g-today", "today", "Today", glossInline(x.today, find)) +
+      "<td class=\"g-state\" data-label=\"State\"><span class=\"g-codes\">" + esc(x.codes.join(" ")) + "</span><button type=\"button\" class=\"g-links\" title=\"Decision links\" aria-label=\"Decision links\">" + NOTEPAD + "</button></td></tr>";
+    const itemRow = (x) => "<tr data-item=\"" + x.line + "\">" + cell("td", "g-term", "word", "", esc(x.word)) + cell("td", "g-def", "text", "Text", glossInline(x.text, find)) + "</tr>";
+    const head = { term: "<tr><th>Term</th><th>Definition</th><th>Avoid</th><th>Today</th><th>State</th></tr>", item: "<tr><th>Word</th><th>Text</th></tr>" };
+    const partsHtml = (parts) => {
+      let html = "", open = null;
+      const close = () => { if (open) html += "</tbody></table>"; open = null; };
+      parts.forEach((x) => {
+        if (x.type === "raw") { close(); html += "<p class=\"g-raw\">" + esc(x.text) + "</p>"; return; }
+        if (open !== x.type) { close(); open = x.type; html += "<table class=\"g-table g-" + x.type + "s\"><thead>" + head[x.type] + "</thead><tbody>"; }
+        html += x.type === "term" ? termRow(x.term) : itemRow(x.item);
+      });
+      close();
+      return html;
+    };
+    const html = () => {
+      const m = model;
+      return "<h1>" + esc(m.title ? m.title.text : name(p)) + "</h1>" +
+        (m.intro || editing ? "<p class=\"g-intro\" data-edit=\"intro\">" + (m.intro ? glossInline(m.intro.text, find) : "") + "</p>" : "") +
+        m.raw.map((r) => "<p class=\"g-raw\">" + esc(r.text) + "</p>").join("") +
+        m.sections.map((s) => "<section><h2 data-edit=\"section\" data-sec=\"" + s.line + "\">" + esc(s.title) + " " + total(s.kind === "list" ? s.items.length : s.terms.length) + "</h2>" + partsHtml(s.parts) +
+          (editing && s.kind === "terms" ? "<button type=\"button\" class=\"ghost g-add\" data-add=\"" + s.line + "\">+ Term</button>" : "") + "</section>").join("");
+    };
+    const redraw = async () => {
+      const now = await currentText(p);
+      if (S.path !== p || S.redraw !== redraw) return;
+      text = now || "";
+      model = Glossary.parse(text);
+      [terms, items, secs, forms].forEach((m) => m.clear());
+      model.sections.forEach((s) => {
+        secs.set(s.line, s);
+        s.items.forEach((x) => items.set(x.line, x));
+        s.terms.forEach((x) => {
+          terms.set(x.line, x);
+          [x.name, pluralOf(x.name.toLowerCase())].concat(x.also).forEach((f) => { if (!forms.has(f.toLowerCase())) forms.set(f.toLowerCase(), x); });
+        });
+      });
+      const top = main.scrollTop;
+      if (tip) tip.hidden = true;
+      box.classList.toggle("editing", editing);
+      box.innerHTML = html();
+      decChips(box);
+      main.scrollTop = top;
+    };
+    // Runs one edit on the text that the view shows; a file changed under the view is drawn again first.
+    const change = async (edit) => {
+      const now = await currentText(p);
+      if (S.path !== p || S.redraw !== redraw) return;
+      if ((now || "") !== text) { toast("The file changed. Look again, then edit."); await redraw(); return; }
+      let out;
+      try { out = edit(text); } catch (err) { toast(err.message); return false; }
+      if (out !== text) setDraft(p, out);
+      await redraw();
+      return true;
+    };
+    const editor = (el, value, apply) => {
+      el.innerHTML = "<div class=\"g-editor\"><textarea spellcheck=\"true\" aria-label=\"Markdown\"></textarea><div class=\"row\"><button type=\"button\" class=\"save dirty\" data-ok>Apply</button><button type=\"button\" data-no>Cancel</button></div></div>";
+      const ta = $("textarea", el);
+      ta.value = value;
+      ta.rows = Math.min(8, Math.max(2, Math.ceil(value.length / 48)));
+      const ok = () => {
+        const v = ta.value.replace(/\s*[\r\n]+\s*/g, " ");
+        if (v === value) redraw();
+        else change((tx) => apply(tx, v));
+      };
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ok(); }
+        else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); redraw(); }
+      });
+      $("[data-ok]", el).addEventListener("click", ok);
+      $("[data-no]", el).addEventListener("click", () => redraw());
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    };
+    const startEdit = (el) => {
+      const field = el.getAttribute("data-edit");
+      if (field === "intro") return editor(el, model.intro ? model.intro.text : "", (tx, v) => Glossary.setIntro(tx, v.trim()));
+      if (field === "section") { const s = secs.get(Number(el.getAttribute("data-sec"))); return editor(el, s.title, (tx, v) => Glossary.setSection(tx, s.line, v.trim())); }
+      const tr = el.closest("tr");
+      if (tr.hasAttribute("data-item")) { const x = items.get(Number(tr.getAttribute("data-item"))); return editor(el, x[field], (tx, v) => Glossary.setItem(tx, x.line, field, v.trim())); }
+      const x = terms.get(Number(tr.getAttribute("data-at")));
+      editor(el, x[field], (tx, v) => Glossary.setTerm(tx, x.line, field, v.trim()));
+    };
+    const addForm = (b) => {
+      const line = Number(b.getAttribute("data-add"));
+      b.outerHTML = "<form class=\"decform g-new\"><label>Term<input name=\"name\" required autocomplete=\"off\"></label><label>Definition<input name=\"def\" autocomplete=\"off\"></label><div class=\"row\"><button type=\"submit\" class=\"save dirty\">Add</button><button type=\"button\" data-no>Cancel</button></div></form>";
+      const f = $(".g-new", box);
+      f.addEventListener("submit", (e) => { e.preventDefault(); change((tx) => Glossary.addTerm(tx, line, field(f, "name").trim(), field(f, "def").trim())); });
+      $("[data-no]", f).addEventListener("click", () => redraw());
+      $("[name=name]", f).focus();
+    };
+    const links = async (b) => {
+      const x = terms.get(Number(b.closest("tr").getAttribute("data-at")));
+      const codes = await window.DesignApp.pickDecisions({ title: "Decision links", chosen: x.codes, multiple: true });
+      if (codes) change((tx) => Glossary.setCodes(tx, x.line, codes));
+    };
+    const jump = (line) => {
+      const tr = box.querySelector("tr[data-at=\"" + line + "\"]");
+      if (!tr) return;
+      main.scrollTop += tr.getBoundingClientRect().top - main.getBoundingClientRect().top - Math.max(0, (main.clientHeight - tr.offsetHeight) / 2);
+      tr.classList.remove("flash");
+      void tr.offsetWidth;
+      tr.classList.add("flash");
+    };
+    box.addEventListener("click", (e) => {
+      if (e.target.closest(".g-editor, .g-new")) return;
+      const b = e.target.closest("button.g-links");
+      if (b) { links(b); return; }
+      const add = e.target.closest("[data-add]");
+      if (add) { addForm(add); return; }
+      const el = editing && e.target.closest("[data-edit]");
+      if (el) { e.preventDefault(); startEdit(el); return; }
+      const w = e.target.closest("a.g-word");
+      if (w) { e.preventDefault(); jump(Number(w.getAttribute("data-word"))); }
+    });
+    // The hover tip of a term in a text: its definition.
+    box.addEventListener("mouseover", (e) => {
+      const w = e.target.closest("a.g-word");
+      const x = w && terms.get(Number(w.getAttribute("data-word")));
+      if (!x) { if (tip) tip.hidden = true; return; }
+      if (!tip) { tip = document.createElement("div"); tip.className = "g-tip"; main.appendChild(tip); }
+      tip.innerHTML = "<b>" + esc(x.name) + "</b><div>" + esc(x.definition.replace(/\*\*/g, "")) + "</div>";
+      tip.hidden = false;
+      const r = w.getBoundingClientRect(), m = main.getBoundingClientRect();
+      tip.style.left = Math.max(8, Math.min(r.left - m.left, main.clientWidth - tip.offsetWidth - 8)) + "px";
+      tip.style.top = r.bottom - m.top + main.scrollTop + 6 + "px";
+    });
+    $("#glossEdit", t).addEventListener("click", (e) => {
+      editing = !editing;
+      e.currentTarget.textContent = editing ? "Done" : "Edit";
+      e.currentTarget.setAttribute("aria-pressed", String(editing));
+      redraw();
+    });
+    // The same file in the page view; its tools get a way back.
+    $("#glossSource", t).addEventListener("click", async () => {
+      if (S.cleanup) { S.cleanup(); S.cleanup = null; }
+      await viewPage(p, main);
+      if (S.path !== p) return;
+      $("#tools").insertAdjacentHTML("afterbegin", "<button type=\"button\" class=\"ghost\" id=\"glossBack\">Glossary</button>");
+      $("#glossBack").addEventListener("click", () => open(p));
+    });
+    $("#fileHistory", t).addEventListener("click", () => showFileHistory(p));
+    S.redraw = redraw;
+    S.cleanup = () => { S.redraw = null; if (tip) tip.remove(); };
+    await redraw();
   }
 
   function lookupUser() {
@@ -1058,7 +1526,8 @@
     if (S.redraw && S.path === p) S.redraw(op.code);
   }
 
-  function onSubmit(box, run) {
+  // done: what follows a run that went well (the dialog closes when none is given). An error shows in [data-err] of box.
+  function onSubmit(box, run, done) {
     const form = $("form", box);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -1066,27 +1535,140 @@
       form.busy = true;
       const btn = $("[type=submit]", form);
       if (btn) btn.disabled = true;
-      Promise.resolve().then(() => run(form)).then(closeDialog).catch((err) => { $("[data-err]", form).textContent = err.message; })
+      Promise.resolve().then(() => run(form)).then(done || closeDialog).catch((err) => { $("[data-err]", box).textContent = err.message; })
         .finally(() => { form.busy = false; if (btn) btn.disabled = false; });
     });
   }
   const formEnd = (label) => "<p class=\"error\" data-err></p><div class=\"row\"><button type=\"submit\" class=\"save dirty\">" + esc(label) + "</button></div>";
 
-  function placeFields(data, area, topic) {
-    return "<label>Area<input name=\"area\" list=\"decAreas\" required autocomplete=\"off\" value=\"" + esc(area) + "\"></label>" +
-      "<label>Topic<input name=\"topic\" list=\"decTopics\" autocomplete=\"off\" value=\"" + esc(topic) + "\"></label>" +
-      "<datalist id=\"decAreas\">" + Decisions.areaList(data).map((a) => "<option value=\"" + esc(a.name) + "\">").join("") + "</datalist><datalist id=\"decTopics\"></datalist>";
-  }
-  function wirePlace(box, data) {
-    const area = $("[name=area]", box), topic = $("[name=topic]", box), list = $("#decTopics", box), areas = Decisions.areaList(data);
-    const fill = () => {
-      const a = areas.find((x) => x.name === area.value.trim());
-      const topics = a ? a.topics : [...new Set([].concat(...areas.map((x) => x.topics)))];
-      list.innerHTML = topics.map((t) => "<option value=\"" + esc(t) + "\">").join("");
-      topic.required = !(a && !a.topics.length);
+  // A dropdown of suggestions under an input in a .pick box. items(query) -> [{ value, html }]; at most 20 show.
+  // first: the first item is active, so Enter takes it. Arrow keys move, Enter or a tap picks, Escape closes.
+  function suggest(input, items, pick, first) {
+    const list = document.createElement("div");
+    list.className = "pick-list";
+    list.hidden = true;
+    input.parentNode.appendChild(list);
+    let shown = [], at = -1;
+    const mark = () => [...list.children].forEach((el, i) => el.classList.toggle("on", i === at));
+    // The sheet of a dialog cuts what goes past its edge: there the list is fixed to the screen, under the input.
+    list.place = () => {
+      if (list.hidden || !list.closest(".sheet")) return;
+      const r = input.getBoundingClientRect(), v = window.visualViewport;
+      const room = (v ? v.offsetTop + v.height : window.innerHeight) - r.bottom - 10;
+      list.style.left = r.left + "px";
+      list.style.top = r.bottom + 2 + "px";
+      list.style.width = r.width + "px";
+      list.style.maxHeight = Math.max(120, Math.min(360, room)) + "px";
     };
-    area.addEventListener("input", fill);
-    fill();
+    const draw = () => {
+      shown = items(input.value).slice(0, 20);
+      at = first && shown.length ? 0 : -1;
+      list.innerHTML = shown.map((x, i) => "<div class=\"pick-item\" data-i=\"" + i + "\">" + x.html + "</div>").join("");
+      list.hidden = !shown.length;
+      list.place();
+      mark();
+    };
+    // While a pick runs, the focus it gives back to the input does not open the list again.
+    let picking = false;
+    const choose = (i) => { const x = shown[i]; list.hidden = true; picking = true; if (x) pick(x.value); picking = false; };
+    input.addEventListener("input", draw);
+    input.addEventListener("focus", () => { if (!picking) draw(); });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !list.hidden) { e.preventDefault(); e.stopPropagation(); list.hidden = true; return; }
+      if (e.key === "Tab") { list.hidden = true; return; }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (list.hidden) { draw(); return; }
+        const down = e.key === "ArrowDown";
+        at = at < 0 ? (down ? 0 : shown.length - 1) : (at + (down ? 1 : shown.length - 1)) % shown.length;
+        mark();
+        // No scrollIntoView options: older Safari takes them as "align to top" of the page.
+        const el = list.children[at];
+        if (el.offsetTop < list.scrollTop) list.scrollTop = el.offsetTop;
+        else if (el.offsetTop + el.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = el.offsetTop + el.offsetHeight - list.clientHeight;
+      } else if (e.key === "Enter" && !list.hidden && at >= 0) { e.preventDefault(); choose(at); }
+    });
+    list.addEventListener("click", (e) => { const el = e.target.closest("[data-i]"); if (el) choose(Number(el.getAttribute("data-i"))); });  }
+
+  // In the status menu the list is in the flow of the menu: a tap or focus in that menu leaves it open, as closing it
+  // would move the Set button away from under the finger.
+  function pickHome(list) { return list.closest(".popmenu") || list.parentNode; }
+
+  function fileRows(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.data) : []; }
+  function allRows() { return [...S.dec.index.values()].map((h) => h.row); }
+
+  // A decision picker: the chosen codes (el.codes) as chips with a ×, and an input that searches rows().
+  // one(code): a single pick, with no chips.
+  function pickHtml(name) {
+    return "<div class=\"pick\" data-pick=\"" + esc(name) + "\"><span class=\"picked\"></span><input type=\"text\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Code or words\"></div>";
+  }
+  function wirePick(el, rows, codes, one) {
+    const input = $("input", el), picked = $(".picked", el);
+    el.codes = codes.slice();
+    const chips = () => {
+      picked.innerHTML = el.codes.map((c) => {
+        const hit = S.dec.index.get(c);
+        return "<span class=\"chip pchip " + esc(hit ? Decisions.statusClass(hit.row.status) : "") + "\" title=\"" + esc(hit ? hit.row.title : "Unknown decision") + "\">" + esc(c) + "<button type=\"button\" data-x=\"" + esc(c) + "\" aria-label=\"Remove " + esc(c) + "\">&times;</button></span>";
+      }).join("");
+    };
+    picked.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-x]");
+      if (!b) return;
+      el.codes = el.codes.filter((c) => c !== b.getAttribute("data-x"));
+      chips();
+    });
+    suggest(input, (q) => Decisions.search(rows().filter((r) => !el.codes.includes(r.code)), q, 20).map((r) => ({
+      value: r.code,
+      html: "<b>" + esc(r.code) + "</b><span class=\"pt\">" + esc(r.title) + "</span><span class=\"chip " + esc(Decisions.statusClass(r.status)) + "\">" + esc(r.status) + "</span>"
+    })), (code) => {
+      if (one) { one(code); return; }
+      el.codes.push(code);
+      input.value = "";
+      chips();
+      input.focus();
+    }, true);
+    chips();
+  }
+
+  // A review field: free text; while the person types, the paths of the repo that match.
+  function wirePaths(input) {
+    suggest(input, (q) => {
+      const t = q.trim().toLowerCase();
+      return !t || /^https?:/.test(t) ? [] : allPaths().filter((x) => visible(x) && x.toLowerCase().includes(t)).map((x) => ({ value: x, html: "<span class=\"pt\">" + esc(x) + "</span>" }));
+    }, (v) => { input.value = v; }, false);
+  }
+
+  function placeFields() {
+    return "<label>Area<select name=\"area\" required></select></label><label hidden>New area<input name=\"areaNew\" autocomplete=\"off\"></label>" +
+      "<label>Topic<select name=\"topic\"></select></label><label hidden>New topic<input name=\"topicNew\" autocomplete=\"off\"></label>";
+  }
+  // Area: the areas of the file and "New area…"; Topic: the topics of that area and "New topic…". A flat area needs no topic.
+  function wirePlace(box, data, area, topic) {
+    const areas = Decisions.areaList(data);
+    if (area && !areas.some((a) => a.name === area)) areas.push({ name: area, topics: [] });
+    const own = areas.find((a) => a.name === area);
+    if (own && topic && !own.topics.includes(topic)) own.topics.push(topic);
+    const opt = (v, text, attrs) => "<option value=\"" + esc(v) + "\"" + (attrs || "") + ">" + esc(text) + "</option>";
+    const aSel = $("[name=area]", box), tSel = $("[name=topic]", box), aNew = $("[name=areaNew]", box), tNew = $("[name=topicNew]", box);
+    const isNew = (sel) => sel.selectedIndex >= 0 && sel.options[sel.selectedIndex].hasAttribute("data-new");
+    const show = () => [[aSel, aNew], [tSel, tNew]].forEach(([sel, input]) => { input.parentNode.hidden = !isNew(sel); input.required = isNew(sel); });
+    const topics = (keep) => {
+      const a = isNew(aSel) ? null : areas.find((x) => x.name === aSel.value);
+      const flat = !!a && !a.topics.length;
+      tSel.innerHTML = (flat ? opt("", "No topic") : opt("", a ? "Choose a topic" : "Choose an area first", " disabled" + (keep ? "" : " selected"))) +
+        (a ? a.topics.map((t) => opt(t, t, t === keep ? " selected" : "")).join("") : "") +
+        (a || isNew(aSel) ? opt("", "New topic…", " data-new" + (isNew(aSel) ? " selected" : "")) : "");
+      tSel.required = !flat;
+      show();
+    };
+    aSel.innerHTML = (area ? "" : opt("", "Choose an area", " disabled selected")) + areas.map((a) => opt(a.name, a.name, a.name === area ? " selected" : "")).join("") + opt("", "New area…", " data-new");
+    aSel.addEventListener("change", () => { topics(""); if (isNew(aSel)) aNew.focus(); });
+    tSel.addEventListener("change", () => { show(); if (isNew(tSel)) tNew.focus(); });
+    topics(topic);
+  }
+  function placeOf(f, k) {
+    const sel = f.elements.namedItem(k), o = sel.options[sel.selectedIndex];
+    return (o && o.hasAttribute("data-new") ? f.elements.namedItem(k + "New").value : sel.value).trim();
   }
 
   function addDecision(p) {
@@ -1095,62 +1677,115 @@
     const box = openDialog("New decision", "<form class=\"decform\">" +
       "<label>Title<input name=\"title\" maxlength=\"60\" required autocomplete=\"off\"></label>" +
       "<label>Description<textarea name=\"description\" rows=\"5\"></textarea></label>" +
-      placeFields(g.data, "", "") +
-      "<label>Replaces (codes, optional)<input name=\"replaces\" autocomplete=\"off\" placeholder=\"DEC-00012\"></label>" + formEnd("Add") + "</form>");
-    wirePlace(box, g.data);
-    onSubmit(box, (f) => decisionOp(p, { op: "add", title: field(f, "title"), description: field(f, "description"), area: field(f, "area"), topic: field(f, "topic"), replaces: splitCodes(field(f, "replaces")) }));
+      placeFields() +
+      "<div class=\"field\">Replaces (optional)" + pickHtml("replaces") + "</div>" + formEnd("Add") + "</form>");
+    wirePlace(box, g.data, "", "");
+    const replaces = $("[data-pick=replaces]", box);
+    wirePick(replaces, () => fileRows(p), []);
+    onSubmit(box, (f) => decisionOp(p, { op: "add", title: field(f, "title"), description: field(f, "description"), area: placeOf(f, "area"), topic: placeOf(f, "topic"), replaces: replaces.codes.slice() }));
     $("[name=title]", box).focus();
   }
 
-  function statusDialog(p, row, data) {
+  let menuOff = null, menuCode = null;
+  function closeMenu() { const f = menuOff; menuOff = null; menuCode = null; if (f) f(); }
+
+  // The status menu of a row, at its chip. A status that needs nothing more and is not final applies at one click;
+  // Decided, Removed, Review and Blocked take the rest in the menu. A second click on the chip closes it.
+  function statusMenu(p, row, data, chip) {
+    const again = menuCode === row.code;
+    closeMenu();
     const to = Decisions.targets(row);
-    if (!to.length) return;
-    const box = openDialog(row.code + " status", "<p>" + esc(row.title) + "</p><div class=\"chips\">" + to.map((s) => "<button type=\"button\" class=\"chip " + Decisions.statusClass(s) + "\" data-to=\"" + esc(s) + "\">" + esc(s) + "</button>").join("") + "</div><form class=\"decform\" hidden></form>");
-    const form = $("form", box);
-    box.querySelectorAll("[data-to]").forEach((b) => b.addEventListener("click", () => {
-      const s = b.getAttribute("data-to");
-      box.querySelectorAll("[data-to]").forEach((x) => x.classList.toggle("on", x === b));
-      const need = Decisions.needs(s);
-      const input = need === "review" ? "<label>Review link (a URL or a path in the repo)<input name=\"field\" required autocomplete=\"off\" value=\"" + esc(row.review) + "\"></label>"
-        : need === "blockedBy" ? "<label>Blocked by (codes)<input name=\"field\" required autocomplete=\"off\" value=\"" + esc(row.blockedBy.join(", ")) + "\"></label>"
+    if (again || !to.length) return;
+    const main = $("#main");
+    const menu = document.createElement("div");
+    menu.className = "popmenu";
+    menu.innerHTML = "<div class=\"chips\">" + to.map((s) => "<button type=\"button\" class=\"chip " + Decisions.statusClass(s) + "\" data-to=\"" + esc(s) + "\">" + esc(s) + "</button>").join("") + "</div>" +
+      "<form class=\"decform\" hidden></form><p class=\"error\" data-err></p>";
+    main.appendChild(menu);
+    const form = $("form", menu), err = $("[data-err]", menu);
+    // Below the chip, or above it when there is more room there; inside the main view, so it scrolls with the row.
+    // Its height stays inside the screen (it scrolls inside); placed again when its content changes.
+    const place = () => {
+      const r = chip.getBoundingClientRect(), m = main.getBoundingClientRect();
+      const w = Math.min(340, main.clientWidth - 16);
+      menu.style.width = w + "px";
+      menu.style.left = Math.max(8, Math.min(r.left - m.left, main.clientWidth - w - 8)) + "px";
+      menu.style.maxHeight = "";
+      const below = Math.min(window.innerHeight, m.bottom) - r.bottom - 8, above = r.top - Math.max(0, m.top) - 8;
+      const up = menu.offsetHeight > below && above > below, h = Math.min(menu.offsetHeight, up ? above : below);
+      menu.style.maxHeight = h + "px";
+      menu.style.top = (up ? r.top - h - 4 : r.bottom + 4) - m.top + main.scrollTop + "px";
+    };
+    menu.addEventListener("input", place);
+    const off = (e) => { if (!menu.contains(e.target) && !chip.contains(e.target)) closeMenu(); };
+    const onKey = (e) => { if (e.key === "Escape") closeMenu(); };
+    ["mousedown", "touchstart"].forEach((t) => document.addEventListener(t, off, true));
+    document.addEventListener("keydown", onKey);
+    menuCode = row.code;
+    menuOff = () => {
+      menu.remove();
+      ["mousedown", "touchstart"].forEach((t) => document.removeEventListener(t, off, true));
+      document.removeEventListener("keydown", onKey);
+    };
+    let busy = false;
+    menu.querySelectorAll("[data-to]").forEach((b) => b.addEventListener("click", () => {
+      const s = b.getAttribute("data-to"), need = Decisions.needs(s);
+      menu.querySelectorAll("[data-to]").forEach((x) => x.classList.toggle("on", x === b));
+      err.textContent = "";
+      if (!need && s !== "Decided") {
+        form.hidden = true;
+        if (busy) return;
+        busy = true;
+        decisionOp(p, { op: "status", code: row.code, to: s }).then(closeMenu, (e) => { err.textContent = e.message; }).then(() => { busy = false; });
+        return;
+      }
+      const input = need === "review" ? "<div class=\"field\">Review link (a URL or a path in the repo)<div class=\"pick\"><input name=\"field\" required autocomplete=\"off\" aria-label=\"Review link\" value=\"" + esc(row.review) + "\"></div></div>"
+        : need === "blockedBy" ? "<div class=\"field\">Blocked by" + pickHtml("blockedBy") + "</div>"
         : need === "reason" ? "<label>Reason<textarea name=\"field\" rows=\"3\" required></textarea></label>" : "";
       const gone = s === "Decided" ? row.replaces.filter((c) => { const r = Decisions.views(data).find((x) => x.code === c); return r && r.status !== "Removed"; }) : [];
       const note = s === "Decided" ? "<p class=\"hint\">Decided is final." + (gone.length ? " This also sets Removed on " + esc(gone.join(", ")) + "." : "") + "</p>" : s === "Removed" ? "<p class=\"hint\">Removed is final. The row stays in the table.</p>" : "";
-      form.innerHTML = input + note + formEnd("Set " + s);
+      form.innerHTML = input + note + "<div class=\"row\"><button type=\"submit\" class=\"save dirty\">Set " + esc(s) + "</button></div>";
       form.setAttribute("data-to", s);
       form.hidden = false;
-      const el = $("[name=field]", form);
+      if (need === "review") wirePaths($("[name=field]", form));
+      if (need === "blockedBy") wirePick($("[data-pick=blockedBy]", form), () => allRows().filter((r) => r.code !== row.code), row.blockedBy);
+      place();
+      const el = $("input, textarea", form);
       if (el) el.focus();
     }));
-    onSubmit(box, (f) => {
-      const s = f.getAttribute("data-to");
-      const need = Decisions.needs(s);
+    onSubmit(menu, (f) => {
+      const s = f.getAttribute("data-to"), need = Decisions.needs(s);
       const op = { op: "status", code: row.code, to: s };
-      if (need) op[need] = need === "blockedBy" ? splitCodes(field(f, "field")) : field(f, "field");
+      if (need) op[need] = need === "blockedBy" ? $("[data-pick=blockedBy]", f).codes.slice() : field(f, "field");
       return decisionOp(p, op);
-    });
+    }, closeMenu);
+    place();
   }
 
   function linksDialog(p, row) {
     const box = openDialog(row.code + " links", "<form class=\"decform\">" +
-      (row.status === "Decided" ? "" : "<label>Replaces (codes)<input name=\"replaces\" autocomplete=\"off\" value=\"" + esc(row.replaces.join(", ")) + "\"></label>") +
-      "<label>Blocked by (codes)<input name=\"blockedBy\" autocomplete=\"off\" value=\"" + esc(row.blockedBy.join(", ")) + "\"></label>" +
-      "<label>Review (a URL or a path in the repo)<input name=\"review\" autocomplete=\"off\" value=\"" + esc(row.review) + "\"></label>" + formEnd("Apply") + "</form>");
+      (row.status === "Decided" ? "" : "<div class=\"field\">Replaces" + pickHtml("replaces") + "</div>") +
+      "<div class=\"field\">Blocked by" + pickHtml("blockedBy") + "</div>" +
+      "<div class=\"field\">Review (a URL or a path in the repo)<div class=\"pick\"><input name=\"review\" autocomplete=\"off\" aria-label=\"Review\" value=\"" + esc(row.review) + "\"></div></div>" + formEnd("Apply") + "</form>");
+    // Replaces: rows of this table; Blocked by: rows of every decisions table (the rules of Decisions.apply).
+    const replaces = $("[data-pick=replaces]", box), blocked = $("[data-pick=blockedBy]", box);
+    if (replaces) wirePick(replaces, () => fileRows(p).filter((r) => r.code !== row.code), row.replaces);
+    wirePick(blocked, () => allRows().filter((r) => r.code !== row.code), row.blockedBy);
+    wirePaths($("[name=review]", box));
     onSubmit(box, (f) => {
       const op = { op: "links", code: row.code };
-      const replaces = field(f, "replaces");
-      if (replaces !== null && splitCodes(replaces).join() !== row.replaces.join()) op.replaces = splitCodes(replaces);
-      if (splitCodes(field(f, "blockedBy")).join() !== row.blockedBy.join()) op.blockedBy = splitCodes(field(f, "blockedBy"));
+      if (replaces && replaces.codes.join() !== row.replaces.join()) op.replaces = replaces.codes.slice();
+      if (blocked.codes.join() !== row.blockedBy.join()) op.blockedBy = blocked.codes.slice();
       if (field(f, "review").trim() !== row.review) op.review = field(f, "review").trim();
       return Object.keys(op).length > 2 ? decisionOp(p, op) : null;
     });
   }
 
   function moveDialog(p, row, data) {
-    const box = openDialog(row.code + " area and topic", "<form class=\"decform\">" + placeFields(data, row.area, row.topic) + formEnd("Move") + "</form>");
-    wirePlace(box, data);
+    const box = openDialog(row.code + " area and topic", "<form class=\"decform\">" + placeFields() + formEnd("Move") + "</form>");
+    wirePlace(box, data, row.area, row.topic);
     onSubmit(box, (f) => {
-      const area = field(f, "area").trim(), topic = field(f, "topic").trim();
+      const area = placeOf(f, "area"), topic = placeOf(f, "topic");
       return area === row.area && topic === row.topic ? null : decisionOp(p, { op: "move", code: row.code, area, topic });
     });
   }
@@ -1167,14 +1802,118 @@
     await Promise.all(paths.map((p) => cacheFile(cache, p)));
   }
 
-  function tagsOf(text) {
+  function scriptsOf(text) {
     const scripts = [];
     text.replace(/<script\b[\s\S]*?<\/script>/gi, (m, at) => { scripts.push([at, at + m.length]); return m; });
+    return scripts;
+  }
+
+  function tagsOf(text) {
+    const scripts = scriptsOf(text);
     const out = [];
     let m;
     TAG.lastIndex = 0;
     while ((m = TAG.exec(text))) out.push({ at: m.index, end: m.index + m[0].length, state: m[1], code: scripts.some(([a, b]) => m.index >= a && m.index < b) });
     return out;
+  }
+
+  // The state holders of an HTML source (<td class="state"> or <span class="state">), not those in a <script>.
+  // end: the end of the opening tag.
+  function statesOf(text) {
+    const scripts = scriptsOf(text);
+    const re = /<(td|span) class="state">/g;
+    const out = [];
+    let m;
+    while ((m = re.exec(text))) if (!scripts.some(([a, b]) => m.index >= a && m.index < b)) out.push({ end: m.index + m[0].length, tag: m[1] });
+    return out;
+  }
+
+  // The elements of an HTML source whose text the page can edit (th, td, caption, h1 to h6), not those in a <script>
+  // and not the state holders. end: the end of the opening tag.
+  function cellsOf(text) {
+    const scripts = scriptsOf(text);
+    const re = /<(th|td|caption|h[1-6])(\s[^>]*)?>/gi;
+    const out = [];
+    let m;
+    while ((m = re.exec(text))) {
+      if (scripts.some(([a, b]) => m.index >= a && m.index < b) || /\bclass="state"/.test(m[2] || "")) continue;
+      out.push({ end: m.index + m[0].length, name: m[1].toLowerCase() });
+    }
+    return out;
+  }
+
+  const CELL_BREAKERS = /<\/?(?:td|th|tr|table|caption|h[1-6])|<script|class="state"/i;
+  // The editable source of the n-th cell: its inner source up to a state holder in it (the holder stays). Null when
+  // the structure cannot be read.
+  function cellPart(text, n) {
+    const c = cellsOf(text)[n];
+    if (!c) return null;
+    const re = new RegExp("<(/?)" + c.name + "\\b[^>]*>", "gi");
+    re.lastIndex = c.end;
+    let depth = 1, m;
+    while (depth && (m = re.exec(text))) depth += m[1] ? -1 : 1;
+    if (depth) return null;
+    const inner = text.slice(c.end, m.index);
+    const holder = inner.indexOf("<span class=\"state\">");
+    const part = holder < 0 ? inner : inner.slice(0, holder);
+    if (CELL_BREAKERS.test(part)) return null;
+    return { at: c.end, text: part };
+  }
+
+  async function cellSource(p, n) {
+    const text = await currentText(p);
+    const c = text === null ? null : cellPart(text, n);
+    if (!c) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
+    return c.text;
+  }
+
+  // The n-th cell: its editable source before becomes after (HTML, as typed).
+  async function setCellSource(p, n, before, after) {
+    if (typeof after !== "string") throw new Error("The new text is not a text.");
+    const bad = CELL_BREAKERS.exec(after);
+    if (bad) throw new Error("The text cannot hold " + bad[0] + ": it would break the table or the page. Write it without.");
+    return editSource(p, (text) => {
+      const c = cellPart(text, n);
+      if (!c || c.text !== before) return null;
+      return text.slice(0, c.at) + after + text.slice(c.at + before.length);
+    });
+  }
+
+  // A double-quoted string field of a data line (key quoted in a JSON-style line, else unquoted): where its literal is.
+  function fieldOf(line, field) {
+    const name = field.replace(/[^\w$]/g, "");
+    const head = /^\s*\{\s*"/.test(line) ? "\"" + name + "\"" : "(?:^|[\\s{,])" + name;
+    const m = new RegExp(head + "\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\")").exec(line);
+    if (!m) return null;
+    let value;
+    try { value = JSON.parse(m[1]); } catch (e) { return null; }
+    return { at: m.index + m[0].length - m[1].length, end: m.index + m[0].length, value };
+  }
+
+  function lineOf(lines, key) {
+    const hits = lines.filter((l) => l.includes(key));
+    return hits.length === 1 ? lines.indexOf(hits[0]) : -1;
+  }
+
+  async function lineField(p, key, field) {
+    const text = await currentText(p);
+    const i = text === null ? -1 : lineOf(text.split("\n"), key);
+    const f = i < 0 ? null : fieldOf(text.split("\n")[i], field);
+    if (!f) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
+    return f.value;
+  }
+
+  // The field of the one line that holds key: its string value before becomes after.
+  async function setLineField(p, key, field, before, after) {
+    if (typeof after !== "string") throw new Error("The new text is not a text.");
+    return editSource(p, (text) => {
+      const lines = text.split("\n");
+      const i = lineOf(lines, key);
+      const f = i < 0 ? null : fieldOf(lines[i], field);
+      if (!f || f.value !== before) return null;
+      lines[i] = lines[i].slice(0, f.at) + JSON.stringify(after) + lines[i].slice(f.end);
+      return lines.join("\n");
+    });
   }
 
   function liveHtml(text) {
@@ -1185,6 +1924,20 @@
       last = t.end;
     });
     out += text.slice(last);
+    let held = "";
+    last = 0;
+    statesOf(out).forEach((h, n) => {
+      held += out.slice(last, h.end - 1) + " data-state-at=\"" + n + "\">";
+      last = h.end;
+    });
+    out = held + out.slice(last);
+    let cells = "";
+    last = 0;
+    cellsOf(out).forEach((c, n) => {
+      cells += out.slice(last, c.end - 1) + " data-cell-at=\"" + n + "\">";
+      last = c.end;
+    });
+    out = cells + out.slice(last);
     const script = "<script src=\"" + new URL("inplace.js", location.href).href + "\"></script>";
     const body = out.lastIndexOf("</body>");
     return body < 0 ? out + script : out.slice(0, body) + script + out.slice(body);
@@ -1228,6 +1981,43 @@
     });
   }
 
+  function linkCodes(codes) {
+    if (!Array.isArray(codes)) throw new Error("The decision links are not a list.");
+    codes.forEach((c) => { if (typeof c !== "string" || !/^DEC-\d{5}$/.test(c)) throw new Error("Not a decision code: " + String(c)); });
+    return codes;
+  }
+
+  // The n-th state holder of an HTML source: its content (decision spans only) becomes the given codes, in that order.
+  async function setStateLinks(p, n, codes) {
+    const spans = linkCodes(codes).map((c) => "<span class=\"dec\">" + c + "</span>").join(" ");
+    return editSource(p, (text) => {
+      const h = statesOf(text)[n];
+      if (!h) return null;
+      const m = /^(?:<span class="dec">DEC-\d{5}<\/span>(?: <span class="dec">DEC-\d{5}<\/span>)*)?<\/(td|span)>/.exec(text.slice(h.end));
+      if (!m || m[1] !== h.tag) return null;
+      return text.slice(0, h.end) + spans + "</" + h.tag + ">" + text.slice(h.end + m[0].length);
+    });
+  }
+
+  // The one line of a data file that holds key: its dec field becomes the codes, joined by one space.
+  async function setLineLinks(p, key, codes) {
+    const value = linkCodes(codes).join(" ");
+    return editSource(p, (text) => {
+      const lines = text.split("\n");
+      const hits = lines.filter((l) => l.includes(key));
+      if (hits.length !== 1) return null;
+      const i = lines.indexOf(hits[0]);
+      const re = /("dec"\s*:\s*"|(?:^|[\s{,])dec\s*:\s*")[^"]*"/;
+      if (re.test(lines[i])) lines[i] = lines[i].replace(re, (m, head) => head + value + "\"");
+      else if (value) {
+        const at = lines[i].indexOf(key) + key.length;
+        const field = /^\s*\{\s*"/.test(lines[i]) ? ",\"dec\":\"" + value + "\"" : ", dec: \"" + value + "\"";
+        lines[i] = lines[i].slice(0, at) + field + lines[i].slice(at);
+      }
+      return lines.join("\n");
+    });
+  }
+
   async function viewLive(p, main) {
     const folder = folderOf(p);
     await syncFolder(folder);
@@ -1236,12 +2026,22 @@
     const frame = $("iframe", main);
     frame.src = filesUrl(p);
     const L = C.liveValues.find((l) => l.output.startsWith(folder));
-    const t = setTools("<a class=\"ghost btn\" target=\"_blank\" rel=\"noopener\" href=\"" + esc(filesUrl(p)) + "\">Full screen</a><button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>");
+    const t = setTools("<a class=\"ghost btn\" target=\"_blank\" rel=\"noopener\" href=\"" + esc(filesUrl(p)) + "\">Full screen</a><button type=\"button\" class=\"ghost\" id=\"editText\" aria-pressed=\"false\">Edit text</button><button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>");
     $("#fileHistory", t).addEventListener("click", () => showFileHistory(L ? L.output : p));
+    // Edit text: off each time a live view opens. The pages in the frames read the flag and take the event.
+    const editBtn = $("#editText", t);
+    const setEdit = (on) => {
+      window.DesignApp.editText = on;
+      editBtn.setAttribute("aria-pressed", String(on));
+      editBtn.textContent = on ? "Edit text: on" : "Edit text";
+      window.dispatchEvent(new Event("design-edittext"));
+    };
+    setEdit(false);
+    editBtn.addEventListener("click", () => setEdit(!window.DesignApp.editText));
     const onStorage = (e) => { if (!e.key || C.liveValues.some((l) => l.key === e.key)) refreshSave(); };
     window.addEventListener("storage", onStorage);
     const poll = setInterval(refreshSave, 3000);
-    S.cleanup = () => { window.removeEventListener("storage", onStorage); clearInterval(poll); };
+    S.cleanup = () => { window.removeEventListener("storage", onStorage); clearInterval(poll); window.DesignApp.editText = false; window.dispatchEvent(new Event("design-edittext")); };
   }
 
   function loadScript(src) {
@@ -1261,6 +2061,21 @@
       excalidraw.catch(() => { excalidraw = null; });
     }
     return excalidraw;
+  }
+
+  // Items of the public libraries in vendor/excalidraw-libs, for the library panel of each board. Fetched once per page
+  // load; a file that fails is left out.
+  let boardLibrary = null;
+  function loadBoardLibrary() {
+    if (!boardLibrary) {
+      const dir = new URL("vendor/excalidraw-libs/", location.href).href;
+      const get = (name) => fetch(dir + name).then((r) => { if (!r.ok) throw new Error(r.status + " " + name); return r.json(); });
+      const skip = (err) => { console.warn("Library not loaded: " + err.message); return []; };
+      boardLibrary = get("index.json")
+        .then((names) => Promise.all(names.map((name) => get(name).then((d) => d.libraryItems || d.library || [], skip))))
+        .then((lists) => [].concat(...lists), (err) => { boardLibrary = null; return skip(err); });
+    }
+    return boardLibrary;
   }
 
   let mermaidLib = null, diagramId = 0;
@@ -1323,8 +2138,16 @@
     if (S.path !== p) return;
     const scene = parseBoard(text, X);
     main.innerHTML = "<div class=\"board\"></div>";
-    fileTools(p);
+    const t = fileTools(p);
+    t.insertAdjacentHTML("afterbegin", "<button type=\"button\" class=\"ghost\" id=\"decFrame\">Decision frame</button>");
     let api = null, last = null, timer = 0, touched = false;
+    $("#decFrame", t).addEventListener("click", async () => {
+      const codes = await window.DesignApp.pickDecisions({ title: "Decision frame", multiple: false });
+      const d = codes && window.DesignApp.decision(codes[0]);
+      if (!d || !api) return;
+      touched = true;
+      addDecisionFrame(X, api, d.code + " " + d.title);
+    });
     const holder = $(".board", main);
     const touch = () => { touched = true; };
     ["pointerdown", "keydown", "drop", "paste"].forEach((e) => holder.addEventListener(e, touch, true));
@@ -1342,7 +2165,14 @@
     root.render(React.createElement(X.Excalidraw, {
       theme: "dark",
       initialData: { elements: scene.elements, appState: Object.assign({}, scene.appState, { collaborators: new Map() }), files: scene.files, scrollToContent: true },
-      excalidrawAPI: (a) => { api = a; setTimeout(() => { if (api && last === null) last = snapshot(); }, 300); },
+      excalidrawAPI: (a) => {
+        api = a;
+        setTimeout(() => { if (api && last === null) last = snapshot(); }, 300);
+        // The library changes no element: no draft.
+        loadBoardLibrary().then((items) => {
+          if (api === a && items.length) a.updateLibrary({ libraryItems: items, merge: true, defaultStatus: "published" }).catch((err) => console.warn(err));
+        });
+      },
       onChange,
       UIOptions: { canvasActions: { loadScene: false, saveToActiveFile: false, export: { saveFileToDisk: true } } }
     }));
@@ -1350,7 +2180,31 @@
       clearTimeout(timer);
       if (api && touched && last !== null) { const json = snapshot(); if (json !== last) setDraft(p, json); }
       root.unmount();
+      api = null;
     };
+  }
+
+  // A frame named after a decision, then selected. Selected elements: the frame goes around them and they become its
+  // children, as the frame tool of Excalidraw does it (frame last in the element array, frameId on each child and its
+  // bound text). Nothing selected: an empty frame in the middle of the view.
+  function addDecisionFrame(X, api, name) {
+    const st = api.getAppState();
+    const all = api.getSceneElementsIncludingDeleted();
+    const ids = new Set(all.filter((e) => !e.isDeleted && e.type !== "frame" && st.selectedElementIds[e.id]).map((e) => e.id));
+    all.forEach((e) => { if (!e.isDeleted && e.containerId && ids.has(e.containerId)) ids.add(e.id); });
+    let box;
+    if (ids.size) {
+      const b = X.getCommonBounds(all.filter((e) => ids.has(e.id)));
+      const m = 20;
+      box = { x: b[0] - m, y: b[1] - m, width: b[2] - b[0] + 2 * m, height: b[3] - b[1] + 2 * m };
+    } else {
+      const z = st.zoom.value;
+      const w = Math.min(400, 0.6 * st.width / z), h = Math.min(0.75 * w, 0.6 * st.height / z);
+      box = { x: st.width / 2 / z - st.scrollX - w / 2, y: st.height / 2 / z - st.scrollY - h / 2, width: w, height: h };
+    }
+    const frame = X.newElementWith(X.convertToExcalidrawElements([{ type: "frame", children: [], name }])[0], box);
+    const elements = all.map((e) => (ids.has(e.id) ? X.newElementWith(e, { frameId: frame.id }) : e)).concat(frame);
+    api.updateScene({ elements, appState: { selectedElementIds: { [frame.id]: true }, selectedGroupIds: {}, editingGroupId: null }, commitToHistory: true });
   }
 
   async function boardSvg(text) {
@@ -1387,7 +2241,7 @@
     const body = $("#vBody", out);
     if (k === "page") { const a = document.createElement("article"); a.className = "md"; renderMarkdown(text, p, a); body.appendChild(a); }
     else if (k === "board") body.appendChild(await boardSvg(text));
-    else body.innerHTML = "<pre class=\"mono\">" + esc(text.length > 200000 ? text.slice(0, 200000) + "\n..." : text) + "</pre>";
+    else body.innerHTML = "<pre class=\"mono syntax rich\">" + Syntax.highlight(text.length > 200000 ? text.slice(0, 200000) + "\n..." : text, Syntax.langOf(p)) + "</pre>";
     $("#vDiff", out).addEventListener("click", () => { body.innerHTML = diffHtml(text, now); });
     if (k !== "decisions") $("#vRestore", out).addEventListener("click", () => {
       if (S.cleanup) { S.cleanup(); S.cleanup = null; }
@@ -1519,6 +2373,11 @@
     $("#login").hidden = true;
     $("#app").hidden = false;
     $(".brand").textContent = C.title;
+    // The project board of the team: only a GitHub address.
+    const board = typeof C.project === "string" && C.project.startsWith("https://github.com/");
+    $("#project").hidden = !board;
+    if (board) $("#project").href = C.project;
+    else $("#project").removeAttribute("href");
     lookupUser();
     loadDrafts();
     loadMark();
@@ -1547,6 +2406,14 @@
   $("#newPage").addEventListener("click", () => newFile("page"));
   $("#newBoard").addEventListener("click", () => newFile("board"));
   $("#files").addEventListener("click", (e) => {
+    // A link in the row of a fold (a live folder): it opens its view and the fold; the arrow alone only folds.
+    const a = e.target.closest("summary a[data-path]");
+    if (a) {
+      e.preventDefault();
+      a.closest("details").open = true;
+      location.hash = a.getAttribute("href");
+      return;
+    }
     const b = e.target.closest("[data-new]");
     if (!b) return;
     e.preventDefault();
@@ -1558,10 +2425,29 @@
   });
   document.addEventListener("toggle", (e) => {
     const key = e.target.getAttribute && e.target.getAttribute("data-fold");
-    if (!key || folds()[key] === e.target.open) return;
+    if (!key) return;
+    syncAll();
+    if (folds()[key] === e.target.open) return;
     folds()[key] = e.target.open;
-    keep("design.folds." + C.repo, JSON.stringify(folds()));
+    keep("design.folds2." + C.repo, JSON.stringify(folds()));
   }, true);
+  // A tap or focus outside a picker closes its dropdown (mouse and touch: older Safari has no pointer events).
+  ["mousedown", "touchstart", "focusin"].forEach((t) => document.addEventListener(t, (e) => {
+    document.querySelectorAll(".pick-list").forEach((l) => { if (!pickHome(l).contains(e.target)) l.hidden = true; });
+  }, true));
+  // A dropdown in a dialog stays under its input when the dialog scrolls or the screen changes size.
+  const placeLists = () => document.querySelectorAll(".sheet .pick-list").forEach((l) => l.place());
+  document.addEventListener("scroll", placeLists, true);
+  window.addEventListener("resize", placeLists);
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", placeLists);
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-all]");
+    if (!b) return;
+    e.preventDefault();
+    const open = !b.getAttribute("data-open");
+    foldsIn(b.getAttribute("data-all")).forEach((d) => { d.open = open; });
+    syncAll();
+  });
   $("#signOut").addEventListener("click", async () => {
     if (!confirm("Sign out on this device? This removes the token and the files that this device keeps. Unsaved changes stay.")) return;
     try { localStorage.removeItem(TOKEN); localStorage.removeItem(REPO); } catch (e) { return; }
@@ -1587,12 +2473,38 @@
   let saved = null;
   try { saved = localStorage.getItem(TOKEN); } catch (e) { saved = null; }
   window.DesignApp = {
-    changes, refreshSave, editTag, editState, tagStates: [], user: null,
+    changes, refreshSave, editTag, editState,
+    setStateLinks,
+    setLineLinks,
+    cellSource,
+    setCellSource,
+    lineField,
+    setLineField,
+    editText: false,
+    tagStates: [], user: null,
     decision(code) {
       const hit = S.dec.index.get(String(code).trim());
       return hit ? { code: hit.row.code, title: hit.row.title, status: hit.row.status, href: decHref(hit.row.code) } : null;
+    },
+    // The picker in the app dialog, over the rows of all games. Resolves to the codes at Apply (multiple: false: at the
+    // pick), or to null when the dialog closes. A page in a same-origin frame calls it on its parent: it runs here.
+    pickDecisions(opts) {
+      const o = opts || {};
+      const multiple = o.multiple !== false;
+      return new Promise((resolve) => {
+        const box = openDialog(String(o.title || (multiple ? "Choose decisions" : "Choose a decision")), "<div class=\"decform\">" + pickHtml("dialog") +
+          (multiple ? "<div class=\"row\"><button type=\"button\" class=\"save dirty\" data-apply>Apply</button></div>" : "") + "</div>");
+        S.dialogDone = () => resolve(null);
+        const el = $("[data-pick=dialog]", box);
+        const finish = (codes) => { S.dialogDone = null; closeDialog(); resolve(codes); };
+        wirePick(el, allRows, multiple && Array.isArray(o.chosen) ? o.chosen.map(String) : [], multiple ? null : (code) => finish([code]));
+        if (multiple) $("[data-apply]", box).addEventListener("click", () => finish(el.codes.slice()));
+        $("input", el).focus();
+      });
     }
   };
-  if (saved) signIn(saved).catch(showLogin);
-  else showLogin();
+  const start = (token) => (token ? signIn(token).catch(showLogin) : showLogin());
+  // A local run (serve.js) takes the token of the gh CLI. The public address asks for it.
+  if (saved || !/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) start(saved);
+  else fetch("token").then((r) => (r.ok ? r.text() : "")).then(start, () => start(""));
 })();
