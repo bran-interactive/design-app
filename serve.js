@@ -13,7 +13,8 @@ http.createServer((req, res) => {
   // Only a page that this server served gets an answer: another site in the browser must not reach the token.
   const host = req.headers.host;
   if (host !== "localhost:" + port && host !== "127.0.0.1:" + port) return end(res, 403, "");
-  const name = decodeURIComponent(new URL(req.url, "http://" + host).pathname);
+  let name;
+  try { name = decodeURIComponent(new URL(req.url, "http://" + host).pathname); } catch (err) { return end(res, 400, ""); }
   if (name === "/token") {
     if (req.headers["sec-fetch-site"] !== "same-origin") return end(res, 403, "");
     return execFile("gh", ["auth", "token"], (err, out) => (err ? end(res, 404, "") : end(res, 200, out.trim())));
