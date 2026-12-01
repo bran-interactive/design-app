@@ -206,10 +206,10 @@
     S.pending = list;
     const n = list.filter((x) => x.kind !== "error").length;
     const btn = $("#save");
-    btn.disabled = !n || S.busy;
-    btn.textContent = S.busy ? "Saving..." : n ? "Save (" + n + ")" : "Saved";
-    btn.classList.toggle("dirty", n > 0);
-    document.title = (n ? "* " : "") + C.title;
+    btn.disabled = !list.length || S.busy;
+    btn.textContent = S.busy ? "Saving..." : n ? "Save (" + n + ")" : list.length ? "Cannot save" : "Saved";
+    btn.classList.toggle("dirty", list.length > 0);
+    document.title = (list.length ? "* " : "") + C.title;
     document.querySelectorAll("#files a[data-path]").forEach((a) => {
       const p = a.getAttribute("data-path");
       const f = folderOf(p);
@@ -320,7 +320,7 @@
     if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
     const list = await refreshSave();
     const real = list.filter((x) => x.kind !== "error");
-    if (!real.length) return;
+    if (!list.length) return;
     const badge = { new: "new", edited: "changed", deleted: "deleted", values: "values", error: "error" };
     const items = list.map((x, i) => {
       const body = x.kind === "error"
@@ -328,15 +328,16 @@
         : diffHtml(x.before, x.text);
       return "<details class=\"change\"" + (list.length <= 3 ? " open" : "") + "><summary><span class=\"badge " + x.kind + "\">" + badge[x.kind] + "</span> <span class=\"cpath\">" + esc(x.path) + "</span> <span class=\"stat\">" + (x.kind === "error" ? "" : esc(statOf(x))) + "</span> <button type=\"button\" class=\"link\" data-discard=\"" + i + "\">Discard</button></summary>" + body + "</details>";
     }).join("");
-    const box = openDialog("Save " + summary(real) + " in one commit", "<div class=\"changes\">" + items + "</div><label class=\"msg\">Commit message<textarea id=\"commitMsg\" rows=\"6\"></textarea></label><div class=\"row\"><button id=\"commit\" type=\"button\" class=\"save dirty\">Save</button></div>");
+    const box = openDialog(real.length ? "Save " + summary(real) + " in one commit" : "Changes that cannot be saved", "<div class=\"changes\">" + items + "</div>" + (real.length ? "<label class=\"msg\">Commit message<textarea id=\"commitMsg\" rows=\"6\"></textarea></label><div class=\"row\"><button id=\"commit\" type=\"button\" class=\"save dirty\">Save</button></div>" : ""));
     const auto = defaultMessage(real);
-    $("#commitMsg", box).value = auto;
+    if (real.length) $("#commitMsg", box).value = auto;
     box.querySelectorAll("[data-discard]").forEach((b) => b.addEventListener("click", (e) => {
       e.preventDefault();
       const x = list[Number(b.getAttribute("data-discard"))];
       if (!confirm("Discard the unsaved change of " + x.path + "?")) return;
       discard(x).then(() => { closeDialog(); refreshSave().then((l) => { if (l.length) openSave(); }); reopen(); });
     }));
+    if (!real.length) return;
     $("#commit", box).addEventListener("click", (e) => {
       if (e.currentTarget.disabled) return;
       e.currentTarget.disabled = true;
