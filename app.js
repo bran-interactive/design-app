@@ -1882,20 +1882,27 @@
     return { at: c.end, text: part };
   }
 
-  async function cellSource(p, n) {
+  // A short hash of a source: the frame of a live page gets the one of the source it shows.
+  function versionOf(text) {
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(36) + "." + text.length;
+  }
+
+  async function cellSource(p, n, version) {
     const text = await currentText(p);
-    const c = text === null ? null : cellPart(text, n);
+    const c = text === null || versionOf(text) !== version ? null : cellPart(text, n);
     if (!c) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
     return c.text;
   }
 
   // The n-th cell: its editable source before becomes after (HTML, as typed).
-  async function setCellSource(p, n, before, after) {
+  async function setCellSource(p, n, before, after, version) {
     if (typeof after !== "string") throw new Error("The new text is not a text.");
     const bad = CELL_BREAKERS.exec(after);
     if (bad) throw new Error("The text cannot hold " + bad[0] + ": it would break the table or the page. Write it without.");
     return editSource(p, (text) => {
-      const c = cellPart(text, n);
+      const c = versionOf(text) === version ? cellPart(text, n) : null;
       if (!c || c.text !== before) return null;
       return text.slice(0, c.at) + after + text.slice(c.at + before.length);
     });
@@ -1960,7 +1967,7 @@
       last = c.end;
     });
     out = cells + out.slice(last);
-    const script = "<script src=\"" + new URL("inplace.js", location.href).href + "\"></script>";
+    const script = "<script src=\"" + new URL("inplace.js", location.href).href + "\" data-version=\"" + versionOf(text) + "\"></script>";
     const body = out.lastIndexOf("</body>");
     return body < 0 ? out + script : out.slice(0, body) + script + out.slice(body);
   }
@@ -1980,6 +1987,7 @@
     if (out === null) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
     setDraft(p, out);
     await cacheFile(await caches.open("design-files"), p);
+    return { from: versionOf(text), to: versionOf(out) };
   }
 
   function editTag(p, n, from, to) {

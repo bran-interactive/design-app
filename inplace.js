@@ -6,6 +6,8 @@
   const rest = location.href.split(/[?#]/)[0].slice(root.length);
   const here = decodeURIComponent(rest.slice(rest.indexOf("/") + 1));
   const folder = here.slice(0, here.lastIndexOf("/") + 1);
+  // The version of the source that this document shows: its data-cell-at numbers count in that source.
+  let version = document.currentScript && document.currentScript.getAttribute("data-version");
   // The paint of this document (its own or that of a parent frame) calls it: each holder that can change gets its button.
   if (app.setStateLinks) document.__decLinks = links;
   if (app.decision) decorate(document);
@@ -155,7 +157,7 @@
       const p = cell ? here : folder + el.getAttribute("data-edit-file");
       const key = el.getAttribute("data-edit-line"), field = el.getAttribute("data-edit-field");
       let before;
-      try { before = cell ? await app.cellSource(p, n) : await app.lineField(p, key, field); } catch (err) { alert(err.message); return; }
+      try { before = cell ? await app.cellSource(p, n, version) : await app.lineField(p, key, field); } catch (err) { alert(err.message); return; }
       if (token !== seq || !app.editText) return;
       const height = el.getBoundingClientRect().height, top = el.getBoundingClientRect().top;
       const box = document.createElement("div");
@@ -187,7 +189,7 @@
         const after = ta.value;
         if (after === before) { cancel(); return; }
         ok.disabled = no.disabled = true;
-        const done = cell ? app.setCellSource(p, n, before, after) : app.setLineField(p, key, field, before, after);
+        const done = cell ? app.setCellSource(p, n, before, after, version) : app.setLineField(p, key, field, before, after);
         done.then(() => {
           // A cell: the page loads again (the index attributes after it and the decorations follow the new source).
           if (cell) {
@@ -243,7 +245,8 @@
       const done = holder.hasAttribute("data-state-at")
         ? app.setStateLinks(here, Number(holder.getAttribute("data-state-at")), codes)
         : app.setLineLinks(folder + holder.getAttribute("data-edit-file"), holder.getAttribute("data-edit-line"), codes);
-      return done.then(() => {
+      return done.then((v) => {
+        if (holder.hasAttribute("data-state-at") && v.from === version) version = v.to;
         const b = holder.querySelector("button.dec-links");
         holder.textContent = "";
         codes.forEach((code, i) => {
@@ -279,7 +282,8 @@
     const done = el.hasAttribute("data-at")
       ? app.editTag(here, Number(el.getAttribute("data-at")), from, to)
       : app.editState(folder + el.getAttribute("data-edit-file"), el.getAttribute("data-edit-line"), from, to);
-    done.then(() => {
+    done.then((v) => {
+      if (el.hasAttribute("data-at") && v.from === version) version = v.to;
       el.classList.remove(from);
       el.classList.add(to);
     }).catch((err) => alert(err.message));
