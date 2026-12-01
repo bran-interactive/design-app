@@ -345,6 +345,7 @@
   }
 
   async function discard(x) {
+    if (S.cleanup) { S.cleanup(); S.cleanup = null; }
     if (x.kind === "values" || x.kind === "error") {
       try { localStorage.removeItem(x.live.key); } catch (e) { return; }
       delete S.drafts[x.path];
@@ -376,6 +377,7 @@
     }));
     box.querySelectorAll("[data-theirs]").forEach((b) => b.addEventListener("click", () => {
       const x = list[Number(b.getAttribute("data-theirs"))];
+      if (S.cleanup) { S.cleanup(); S.cleanup = null; }
       delete S.drafts[x.path];
       storeDrafts();
       b.closest(".conflict").remove();
@@ -735,6 +737,7 @@
 
   function deleteFile(p) {
     if (!confirm("Delete " + p + "? The delete is saved with the next Save.")) return;
+    if (S.cleanup) { S.cleanup(); S.cleanup = null; }
     if (S.files.has(p)) {
       S.drafts[p] = { base: S.files.get(p).sha, deleted: true };
     } else delete S.drafts[p];
