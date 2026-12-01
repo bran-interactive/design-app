@@ -206,35 +206,44 @@
     return { data, text: serialize(data), ops: kept, dropped };
   }
 
-  function sameList(a, b) { return a.length === b.length && a.every((x, i) => x === b[i]); }
+  function sameRow(a, b) { return JSON.stringify(ordered(a, FIELDS)) === JSON.stringify(ordered(b, FIELDS)); }
 
-  // True when the file holds the op already (a save of the same draft went in).
-  function holds(data, op) {
+  // The row has the values that a signed op (add, status) wrote: same title, status, minute and signer.
+  function holdsSigned(data, op) {
     const raw = find(data, op.code);
     if (!raw) return false;
     const row = view(raw);
     if (op.op === "add") return row.title === String(op.title || "").trim() && row.at === op.at && row.by === op.by;
-    if (op.op === "status") return row.status === op.to && row.at === op.at && row.by === op.by;
-    if (op.op === "move") return row.area === String(op.area || "").trim() && row.topic === String(op.topic || "").trim();
-    if (op.op === "links") {
-      try {
-        return (op.replaces === undefined || sameList(row.replaces, cleanCodes(op.replaces, ""))) &&
-          (op.blockedBy === undefined || sameList(row.blockedBy, cleanCodes(op.blockedBy, ""))) &&
-          (op.review === undefined || row.review === String(op.review).trim());
-      } catch (err) { return false; }
-    }
-    return false;
-  }
-  // A draft is saved as a whole: when the file holds a signed op, it holds every op before it too.
-  function heldOps(data, ops) {
-    const last = ops.map((op) => (op.op === "add" || op.op === "status") && holds(data, op)).lastIndexOf(true);
-    return ops.map((op, k) => k <= last || holds(data, op));
+    return row.status === op.to && row.at === op.at && row.by === op.by;
   }
 
-  function renumberText(text, map) { return String(text).replace(/DEC-\d{5}/g, (c) => map[c] || c); }
+  // True when the save that sent these ops (a list: the first ops of a draft) went in: the fresh data holds their result.
+  // Signed ops: each row they touched holds its add, or else its last status. Only unsigned ops (links, move): each row they
+  // touched equals the row of base + ops. baseText = the text the ops were applied on; opts = as of replay.
+  function landed(data, baseText, sent, opts) {
+    const signed = sent.filter((op) => op.op === "add" || op.op === "status");
+    if (signed.length) {
+      const proof = new Map();
+      signed.forEach((op) => { if (!(proof.has(op.code) && proof.get(op.code).op === "add")) proof.set(op.code, op); });
+      return [...proof.values()].every((op) => holdsSigned(data, op));
+    }
+    if (typeof baseText !== "string") return false;
+    let expected;
+    try { expected = replay(baseText, sent, opts); } catch (err) { return false; }
+    if (expected.dropped.length) return false;
+    return [...new Set(sent.map((op) => op.code))].every((c) => {
+      const mine = find(data, c), want = find(expected.data, c);
+      return !!mine && !!want && sameRow(mine, want);
+    });
+  }
+
+  // A code in a text: DEC- and 5 digits, not inside a longer word, number or hyphenated name.
+  const CODE_IN_TEXT = /(^|[^A-Za-z0-9-])(DEC-\d{5})(?!\d)/g;
+  function swapCodes(text, fn) { return String(text).replace(CODE_IN_TEXT, (m, pre, c) => pre + fn(c)); }
+  function renumberText(text, map) { return swapCodes(text, (c) => map[c] || c); }
 
   function mapOps(ops, map) {
-    const swap = (s) => String(s).replace(/DEC-\d{5}/g, map);
+    const swap = (s) => swapCodes(s, map);
     return ops.map((op) => {
       const out = Object.assign({}, op, { code: map(op.code) });
       if (Array.isArray(op.replaces)) out.replaces = op.replaces.map(map);
@@ -247,8 +256,12 @@
   }
 
   // Re-applies the ops of all decisions drafts on fresh texts, with one code sequence for all files.
-  // items: [{ path, text, ops }]: text = the text the ops go on (the fresh saved file); ops = null for a file with no ops draft
-  // (its text then only gives taken codes). opts.taken(code) and opts.max: codes outside the items.
+  // items: [{ path, text, ops, changed, sent, base }]: text = the text the ops go on (the fresh saved file); ops = null for a file with no
+  // ops draft (its text then only gives taken codes). changed: the fresh file is not the file that the ops were made on.
+  // sent: the first ops of the draft went out in a save; base = the text they were applied on (used only when changed and sent).
+  // Nothing is skipped when the file is not changed or no save sent ops. Otherwise: when the fresh file holds the result of the
+  // sent ops, the save went in, and exactly these ops are skipped; when not, all ops are applied.
+  // opts.taken(code) and opts.max: codes outside the items.
   // New rows keep their codes when free and above every saved code; else they get new codes above all.
   function rebaseAll(items, opts) {
     const o = opts || {};
@@ -257,12 +270,19 @@
     const saved = new Set([].concat(...fileCodes));
     let max = o.max || 0;
     saved.forEach((c) => { max = Math.max(max, codeNum(c)); });
-    const held = items.map((it, i) => it.ops && parsed[i].data ? heldOps(parsed[i].data, it.ops) : null);
+    const elsewhere = (i, c) => items.some((x, j) => j !== i && fileCodes[j].includes(c));
+    const skip = items.map((it, i) => {
+      const n = Math.min(it.sent || 0, it.ops ? it.ops.length : 0);
+      if (!n || !it.changed || !parsed[i].data) return 0;
+      const seen = (c) => elsewhere(i, c) || !!(o.exists && o.exists(c));
+      return landed(parsed[i].data, it.base, it.ops.slice(0, n), { exists: seen, taken: seen }) ? n : 0;
+    });
+    const live = items.map((it, i) => it.ops && parsed[i].data ? it.ops.slice(skip[i]) : null);
     const kept = new Set(), redo = [];
     items.forEach((it, i) => {
-      if (!held[i]) return;
-      it.ops.forEach((op, k) => {
-        if (op.op !== "add" || held[i][k]) return;
+      if (!live[i]) return;
+      live[i].forEach((op) => {
+        if (op.op !== "add") return;
         const free = codeNum(op.code) > max && !saved.has(op.code) && !kept.has(op.code) && !(o.taken && o.taken(op.code));
         if (free) kept.add(op.code); else redo.push([i, op.code]);
       });
@@ -274,29 +294,31 @@
       local[i][c] = formatCode(++n);
       if (!kept.has(c) && !renumbered[c]) renumbered[c] = local[i][c];
     });
-    const pending = items.map((it, i) => held[i] ? it.ops.filter((op, k) => op.op === "add" && !held[i][k]).map((op) => local[i][op.code] || op.code) : []);
+    const pending = items.map((it, i) => live[i] ? live[i].filter((op) => op.op === "add").map((op) => local[i][op.code] || op.code) : []);
     const files = [];
     items.forEach((it, i) => {
       if (!it.ops) return;
-      if (!held[i]) { files.push({ path: it.path, error: parsed[i].error }); return; }
+      if (!live[i]) { files.push({ path: it.path, error: parsed[i].error }); return; }
       const mine = new Set(pending[i]);
       const map = (c) => local[i][c] || (mine.has(c) ? c : renumbered[c] || c);
       const other = (c) => items.some((x, j) => j !== i && (fileCodes[j].includes(c) || pending[j].includes(c)));
-      const res = replay(it.text, mapOps(it.ops.filter((op, k) => !held[i][k]), map), {
+      const res = replay(it.text, mapOps(live[i], map), {
         exists: (c) => other(c) || !!(o.exists && o.exists(c)),
         taken: (c) => other(c) || !!(o.taken && o.taken(c))
       });
       res.path = it.path;
       res.renumbered = local[i];
-      res.skipped = held[i].filter(Boolean).length;
+      res.skipped = skip[i];
       files.push(res);
     });
     return { files, renumbered };
   }
 
-  // One file: re-applies ops on a fresh remote text. opts.taken(code), opts.exists(code) and opts.max: the other decisions files.
+  // One file: re-applies ops on a fresh remote text. opts.taken(code), opts.exists(code) and opts.max: the other decisions files;
+  // opts.changed, opts.sent and opts.base: as the item fields of rebaseAll.
   function rebase(text, ops, opts) {
-    const res = rebaseAll([{ path: "", text, ops }], opts).files[0];
+    const o = opts || {};
+    const res = rebaseAll([{ path: "", text, ops, changed: o.changed, sent: o.sent, base: o.base }], o).files[0];
     if (res.error) fail(res.error);
     return res;
   }

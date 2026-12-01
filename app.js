@@ -15,7 +15,7 @@
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
   const NEW_BOARD = JSON.stringify({ type: "excalidraw", version: 2, source: "design", elements: [], appState: { viewBackgroundColor: "#ffffff", gridSize: null }, files: {} }, null, 2) + "\n";
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, focus: null, redraw: null, wantAdd: null };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, decFail: [], focus: null, redraw: null, wantAdd: null };
   const citeCache = new Map();
   let FOLDS = null;
   const swReady = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready) : Promise.reject(new Error("This browser has no service worker."));
@@ -117,6 +117,7 @@
     delete d.deleted;
     delete d.ops;
     delete d.seed;
+    delete d.sent;
     S.drafts[p] = d;
     storeDrafts();
     refreshSave();
@@ -179,7 +180,8 @@
   let refreshSeq = 0;
   async function refreshSave() {
     const seq = ++refreshSeq;
-    const list = await changes();
+    let list;
+    try { list = await changes(); } catch (err) { return S.pending; }
     if (seq !== refreshSeq) return list;
     S.pending = list;
     const n = list.filter((x) => x.kind !== "error").length;
@@ -246,8 +248,22 @@
   }
   function closeDialog() { $("#dialog").hidden = true; $("#dialogBody").innerHTML = ""; }
 
+  // A decisions draft cannot be saved while a decisions file could not be read: the taken codes would be incomplete.
+  function unreadDecisions() {
+    if (!S.decFail.length || !Object.keys(S.drafts).some((p) => isDecisions(p) && !S.drafts[p].deleted)) return null;
+    return "Could not read " + S.decFail.join(", ") + "; try again.";
+  }
+
   async function openSave() {
     if (S.busy) return;
+    if (S.decFail.length) {
+      // The last read failed: try again now.
+      const notes = await rebaseDecisions();
+      await refreshDecisions();
+      if (notes.some((x) => x.dropped.length || Object.keys(x.renumbered).length)) { tellRebase(notes, false); refreshSave(); return; }
+    }
+    const unread = unreadDecisions();
+    if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
     const list = await refreshSave();
     const real = list.filter((x) => x.kind !== "error");
     if (!real.length) return;
@@ -292,10 +308,11 @@
   }
 
   function showConflicts(list) {
-    // A decisions file with raw text in its draft: that text would replace the rows of the other save, so only "take".
-    const raw = (x) => isDecisions(x.path) && (!x.ops || !x.ops.length || (S.drafts[x.path] || {}).seed !== undefined);
-    const rows = list.map((x, i) => "<div class=\"conflict\"><code>" + esc(x.path) + "</code>" + (raw(x) ? "<p class=\"hint\">Your text of this decisions file cannot replace the other save.</p>" : "") +
-      "<div class=\"row\">" + (raw(x) ? "" : "<button type=\"button\" data-mine=\"" + i + "\">Keep mine</button>") + "<button type=\"button\" data-theirs=\"" + i + "\">Take the saved version</button></div></div>").join("");
+    // A decisions file: its text would replace the rows of the other save, so only "take".
+    const raw = (x) => !x.ops || !x.ops.length || (S.drafts[x.path] || {}).seed !== undefined;
+    const hint = (x) => !isDecisions(x.path) ? "" : "<p class=\"hint\">" + (raw(x) ? "Your text of this decisions file cannot replace the other save." : "Your pending decision changes could not be re-applied on the other save.") + "</p>";
+    const rows = list.map((x, i) => "<div class=\"conflict\"><code>" + esc(x.path) + "</code>" + hint(x) +
+      "<div class=\"row\">" + (isDecisions(x.path) ? "" : "<button type=\"button\" data-mine=\"" + i + "\">Keep mine</button>") + "<button type=\"button\" data-theirs=\"" + i + "\">Take the saved version</button></div></div>").join("");
     const box = openDialog("Another person saved the same files", "<p>Since you started to change these files, another save changed them too. For each file, keep your text (it replaces the other save) or take the saved version (your change goes). Then press Save again.</p>" + rows);
     box.querySelectorAll("[data-mine]").forEach((b) => b.addEventListener("click", () => {
       const x = list[Number(b.getAttribute("data-mine"))];
@@ -321,12 +338,14 @@
       const moved = [];
       for (let attempt = 0; attempt < 3; attempt++) {
         const head = await S.gh.head();
-        if (head.commit !== S.head.commit) {
-          const notes = await loadTree(head);
-          if (notes.some((n) => n.dropped.length)) { tellRebase(notes, true); return; }
-          notes.forEach((n) => Object.keys(n.renumbered).forEach((c) => moved.push(c + " is now " + n.renumbered[c])));
-          if (notes.some((n) => n.path === S.path)) reopen();
-        }
+        let notes;
+        if (head.commit !== S.head.commit) notes = await loadTree(head);
+        else { notes = await rebaseDecisions(); await refreshDecisions(); }
+        const unread = unreadDecisions();
+        if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
+        if (notes.some((n) => n.dropped.length)) { tellRebase(notes, true); return; }
+        notes.forEach((n) => Object.keys(n.renumbered).forEach((c) => moved.push(c + " is now " + n.renumbered[c])));
+        if (notes.some((n) => n.path === S.path)) reopen();
         const list = (await changes()).filter((x) => x.kind !== "error");
         if (!list.length) { closeDialog(); toast("Nothing to save."); return; }
         const conflicts = conflictsOf(list);
@@ -334,6 +353,9 @@
         const entries = list.map((x) => x.kind === "deleted"
           ? { path: x.path, mode: "100644", type: "blob", sha: null }
           : { path: x.path, mode: (S.files.get(x.path) || {}).mode || "100644", type: "blob", content: x.text });
+        // Record how many ops this save sends: if the answer is lost, the next rebase can tell whether the save went in.
+        list.forEach((x) => { const d = S.drafts[x.path]; if (x.ops && x.ops.length && d && d.ops && !d.deleted) d.sent = d.ops.length; });
+        storeDrafts();
         try {
           const saved = await S.gh.commitChanges(S.head, entries, message || defaultMessage(list));
           list.forEach((x) => {
@@ -371,15 +393,16 @@
     return notes;
   }
 
-  async function decisionData(p) {
-    try { return Decisions.parse(await currentText(p)); } catch (err) { return null; }
-  }
-
   async function refreshDecisions() {
     const games = [];
     for (const p of allPaths().filter(isDecisions)) {
-      const data = await decisionData(p);
-      games.push({ game: gameOf(p), path: p, data, codes: data ? Decisions.allCodes(data) : Decisions.codesIn(await currentText(p)) });
+      let data = null, codes = [], error = null;
+      try {
+        const text = await currentText(p);
+        try { data = Decisions.parse(text); } catch (err) { data = null; }
+        codes = data ? Decisions.allCodes(data) : Decisions.codesIn(text);
+      } catch (err) { error = err.message; }
+      games.push({ game: gameOf(p), path: p, data, codes, error });
     }
     const index = new Map();
     games.forEach((g) => { if (g.data) Decisions.views(g.data).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
@@ -401,7 +424,8 @@
   // on the fresh files, with one code sequence for all games; carry new codes into the other unsaved drafts.
   async function rebaseDecisions() {
     const notes = [];
-    const items = [], moved = new Map();
+    const items = [], moved = new Map(), failed = [];
+    S.decFail = [];
     const paths = [...new Set([...S.files.keys(), ...Object.keys(S.drafts)])].filter(isDecisions).sort();
     for (const p of paths) {
       try {
@@ -410,23 +434,29 @@
         const changed = !!d && !!f && f.sha !== (d.base || null);
         if (d && d.ops && !d.deleted && !(changed && d.seed !== undefined && d.base)) {
           const text = changed ? await baseText(p) : d.seed !== undefined ? d.seed : f ? await baseText(p) : "";
-          items.push({ path: p, text, ops: d.ops });
+          const base = changed && d.sent ? (d.base ? dec.decode(await bytesOf(d.base)) : "") : undefined;
+          items.push({ path: p, text, ops: d.ops, changed, sent: d.sent, base });
           moved.set(p, changed);
         } else {
           const text = d && !d.deleted ? d.text : f ? await baseText(p) : null;
           if (text !== null) items.push({ path: p, text, ops: null });
         }
       } catch (err) {
-        continue;
+        failed.push(p);
       }
     }
+    // One file that cannot be read: the taken codes would be incomplete, so no draft changes.
+    if (failed.length) { S.decFail = failed; return notes; }
     let res;
-    try { res = Decisions.rebaseAll(items); } catch (err) { return notes; }
+    try { res = Decisions.rebaseAll(items); } catch (err) { S.decFail = items.map((it) => it.path); return notes; }
+    let marks = false;
     res.files.forEach((r) => {
       const d = S.drafts[r.path];
       if (r.error) return;
       const changed = moved.get(r.path);
       const renumbered = Object.keys(r.renumbered).length > 0;
+      // The mark of a save is used once: now the draft knows if that save went in.
+      if (d.sent !== undefined) { delete d.sent; marks = true; }
       if (!changed && r.text === d.text && !r.dropped.length && !renumbered && r.ops.length === d.ops.length) return;
       if (changed) { d.base = S.files.get(r.path).sha; delete d.seed; }
       d.text = r.text;
@@ -445,7 +475,7 @@
         notes.push({ path: shown ? S.path : p, renumbered: {}, dropped: [] });
       });
     }
-    if (notes.length) storeDrafts();
+    if (notes.length || marks) storeDrafts();
     return notes;
   }
 
@@ -764,9 +794,16 @@
 
   async function viewDecisions(p, main) {
     await refreshDecisions();
-    const text = await currentText(p);
     if (S.path !== p) return;
     const game = gameOf(p);
+    const unread = S.dec.games.find((x) => x.path === p && x.error);
+    if (unread) {
+      if (S.wantAdd === p) S.wantAdd = null;
+      main.innerHTML = "<div class=\"decs\"><div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2></div><p class=\"error\">This file could not be read: " + esc(unread.error) + "</p><p class=\"hint\">Open it again when the connection is back.</p></div>";
+      return;
+    }
+    const text = await currentText(p);
+    if (S.path !== p) return;
     try { Decisions.parse(text); } catch (err) {
       if (S.wantAdd === p) S.wantAdd = null;
       $("#fileHistory", setTools("<button type=\"button\" class=\"ghost\" id=\"fileHistory\">File history</button>")).addEventListener("click", () => showFileHistory(p));
@@ -877,6 +914,8 @@
       op.at = Decisions.stamp();
     }
     await refreshDecisions();
+    const unread = S.dec.games.find((g) => g.error);
+    if (op.op === "add" && unread) throw new Error("Could not read " + unread.path + ". Try again.");
     const text = await currentText(p);
     if (text === null) throw new Error(p + " is not in the repo.");
     if (op.op === "add") op.code = Decisions.formatCode(Math.max(0, ...[].concat(...S.dec.games.map((g) => g.codes)).map(Decisions.codeNum)) + 1);
@@ -1406,8 +1445,9 @@
   window.addEventListener("storage", (e) => {
     if (!DRAFTS || !S.head || e.key !== DRAFTS) return;
     loadDrafts();
+    refreshSave().catch(() => {});
     renderFiles();
-    refreshDecisions().then(() => { if (S.redraw) S.redraw(); });
+    refreshDecisions().then(() => { if (S.redraw) S.redraw(); }).catch(() => {});
   });
   window.addEventListener("hashchange", route);
   window.addEventListener("focus", () => { checkRemote(); refreshSave(); });
