@@ -328,6 +328,28 @@
     });
   }
 
+  // The rows that match a query, best first: exact code, code match, title starts with the query, every word in the title,
+  // every word in the title or the description. Digits or a (partial) code match the code only. Same class: the order of rows.
+  function search(rows, query, limit) {
+    const q = String(query || "").trim().toLowerCase();
+    const max = limit === undefined ? rows.length : limit;
+    if (!q) return rows.slice(0, max);
+    const code = /^(?:dec-?)?(\d+)$/.exec(q);
+    const words = q.split(/\s+/);
+    const rank = (r) => {
+      if (code) {
+        if (codeNum(r.code) === Number(code[1])) return 0;
+        return r.code.slice(4).includes(code[1]) ? 1 : -1;
+      }
+      const title = String(r.title || "").toLowerCase(), desc = String(r.description || "").toLowerCase();
+      if (!words.every((w) => title.includes(w) || desc.includes(w))) return -1;
+      if (title.startsWith(q)) return 2;
+      return words.every((w) => title.includes(w)) ? 3 : 4;
+    };
+    return rows.map((r, i) => ({ r, i, k: rank(r) })).filter((x) => x.k >= 0)
+      .sort((a, b) => a.k - b.k || a.i - b.i).slice(0, max).map((x) => x.r);
+  }
+
   function derived(data, row) {
     const all = views(data);
     const replacedBy = all.filter((r) => r.replaces.includes(row.code)).map((r) => r.code);
@@ -359,7 +381,7 @@
     return parts.join(", ");
   }
 
-  const api = { STATUSES, ORDER, ATTENTION, parse, serialize, stamp, codeNum, formatCode, codesIn, statusClass, readable, views, unreadable, areaList, allCodes, maxCode, nextCode, apply, replay, rebase, rebaseAll, settle, renumberText, targets, needs, sortRows, attention, sections, derived, opLabel, describe };
+  const api = { STATUSES, ORDER, ATTENTION, parse, serialize, stamp, codeNum, formatCode, codesIn, statusClass, readable, views, unreadable, areaList, allCodes, maxCode, nextCode, apply, replay, rebase, rebaseAll, settle, renumberText, targets, needs, sortRows, attention, sections, search, derived, opLabel, describe };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Decisions = api;
 })(this);
