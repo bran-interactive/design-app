@@ -524,9 +524,13 @@
     if (!storeDrafts() || !storeMark()) { S.drafts = JSON.parse(before); S.mark = mark; storeDrafts(); storeMark(); }
   }
 
+  // A load that a later load passed returns no notes and changes nothing: its tree can be older.
+  let treeSeq = 0;
   async function loadTree(head) {
+    const seq = ++treeSeq;
     head = (await settleMark()) || head;
     const files = await S.gh.tree(head.tree);
+    if (seq !== treeSeq) return [];
     S.head = head;
     S.files = files;
     $("#headLink").textContent = C.branch + " @ " + head.commit.slice(0, 7);
@@ -2329,11 +2333,12 @@
     if (!S.gh || S.busy || document.hidden) return;
     try {
       const head = await S.gh.head();
-      if (head.commit === S.head.commit && !S.mark) return;
+      if (S.busy || (head.commit === S.head.commit && !S.mark)) return;
       const before = S.path ? (S.files.get(S.path) || {}).sha : null;
       const folder = S.path && kindOf(S.path) === "live" ? folderOf(S.path) : null;
       const old = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
       const notes = await loadTree(head);
+      if (S.busy) return;
       tellRebase(notes, false);
       const now = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
       if (notes.some((n) => n.path === S.path)) open(S.path);
