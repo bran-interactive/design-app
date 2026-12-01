@@ -316,7 +316,8 @@ test("rebase: every op is applied, the add of a taken code is renumbered", () =>
 });
 
 // A save whose answer was lost: the app settles the mark with what GitHub says, then rebases what is left on the fresh files.
-const MARK = (files) => ({ sha: "c1", parent: "c0", files });
+// files: { path: ops sent }, a copy as the browser stores it.
+const MARK = (files) => ({ sha: "c1", parent: "c0", files: JSON.parse(JSON.stringify(files)) });
 function resume(mark, head, compare, drafts, fresh) {
   const s = D.settle(mark, head, compare, drafts);
   if (s.verdict !== "landed" && s.verdict !== "not landed") return s;
@@ -330,14 +331,14 @@ const base2 = D.serialize(table([row("DEC-00001", { title: "X" }), row("DEC-0000
 const codes = (text) => D.parse(text).rows.map((r) => r.code);
 
 test("settle: verdict from the head and the compare, exactly", () => {
-  const m = MARK({ g: 1 });
+  const m = MARK({ g: [status("DEC-00001", "Proposed")] });
   const v = (head, compare) => D.settle(m, head, compare, {}).verdict;
   assert.equal(v("c1"), "landed");
   assert.equal(v("c0"), "resend");
   assert.equal(v("c7", "ahead"), "landed");
   assert.equal(v("c7", "identical"), "landed");
   assert.equal(v("c7", "diverged"), "not landed");
-  assert.equal(v("c7", "behind"), "not landed");
+  assert.equal(v("c7", "behind"), "undecided");
   assert.equal(v("c7", new Error("500")), "undecided");
   assert.equal(v("c7", undefined), "undecided");
   assert.equal(v(new Error("head read failed")), "undecided");
@@ -346,7 +347,7 @@ test("settle: verdict from the head and the compare, exactly", () => {
 test("settle P1: own add, then own status on the new row, landed, answer lost: no second row", () => {
   const ops = [add("DEC-00003", { at: T("10:00") }), status("DEC-00003", "Proposed", { at: T("10:01") })];
   const commit = D.replay(base2, ops).text;
-  const r = resume(MARK({ g: 2 }), "c1", undefined, { g: ops }, { g: commit });
+  const r = resume(MARK({ g: ops }), "c1", undefined, { g: ops }, { g: commit });
   assert.equal(r.verdict, "landed");
   assert.deepEqual(r.ops.g, []);
   assert.equal(r.files.g.text, commit);
@@ -356,7 +357,7 @@ test("settle P1: own add, then own status on the new row, landed, answer lost: n
 test("settle P2: landed, then another person sets the row to Review: their Review stays, no second row", () => {
   const ops = [add("DEC-00003", { at: T("10:00") }), status("DEC-00001", "Proposed", { at: T("10:00") })];
   const fresh = D.replay(D.replay(base2, ops).text, [status("DEC-00001", "Review", { at: T("10:05"), by: "other", review: "http://r" })]).text;
-  const r = resume(MARK({ g: 2 }), "c2", "ahead", { g: ops }, { g: fresh });
+  const r = resume(MARK({ g: ops }), "c2", "ahead", { g: ops }, { g: fresh });
   assert.equal(r.verdict, "landed");
   assert.equal(r.files.g.text, fresh);
   assert.equal(D.parse(r.files.g.text).rows[0].status, "Review");
@@ -369,7 +370,7 @@ test("settle P3: one commit, two games: one verdict for both", () => {
   const o1 = [add("DEC-00011", { at: T("10:00") }), status("DEC-00011", "Proposed", { at: T("10:01") })];
   const o2 = [add("DEC-00012", { at: T("10:00") })];
   const fresh = { g1: D.replay(base2, o1, { taken: (c) => c === "DEC-00012" }).text, g2: D.replay(base3, o2).text };
-  const mark = MARK({ g1: 2, g2: 1 });
+  const mark = MARK({ g1: o1, g2: o2 });
   const r = resume(mark, "c1", undefined, { g1: o1, g2: o2 }, fresh);
   assert.equal(r.verdict, "landed");
   assert.deepEqual([r.ops.g1, r.ops.g2], [[], []]);
@@ -388,7 +389,7 @@ test("settle P4: not landed, ops that match an earlier saved state: no op is los
   const b2 = D.replay(base2, [status("DEC-00001", "Proposed", { at: T("10:00") })]).text;
   const ops = [status("DEC-00001", "Review", { at: T("10:00"), review: "http://link" }), status("DEC-00001", "Proposed", { at: T("10:00") })];
   const fresh = D.replay(b2, [status("DEC-00002", "Proposed", { at: T("10:02"), by: "other" })]).text;
-  const r = resume(MARK({ g: 2 }), "c2", "diverged", { g: ops }, { g: fresh });
+  const r = resume(MARK({ g: ops }), "c2", "diverged", { g: ops }, { g: fresh });
   assert.equal(r.verdict, "not landed");
   assert.equal(r.files.g.ops.length, 2);
   const x = D.parse(r.files.g.text).rows[0];
@@ -400,7 +401,7 @@ test("settle: landed with later unsent ops: only the later ops go on the fresh f
   const sent = [add("DEC-00003", { title: "mine" }), status("DEC-00001", "Proposed")];
   const later = [moveOp("DEC-00003", "A", "t2"), status("DEC-00002", "Proposed")];
   const commit = D.replay(base2, sent).text;
-  const r = resume(MARK({ g: 2 }), "c1", undefined, { g: sent.concat(later) }, { g: commit });
+  const r = resume(MARK({ g: sent }), "c1", undefined, { g: sent.concat(later) }, { g: commit });
   assert.deepEqual(r.ops.g.map(D.opLabel), later.map(D.opLabel));
   assert.deepEqual(r.files.g.dropped, []);
   assert.deepEqual(r.files.g.renumbered, {});
@@ -412,7 +413,7 @@ test("settle: landed with later unsent ops: only the later ops go on the fresh f
 test("settle: not landed: every op stays and is applied, the taken code is renumbered", () => {
   const ops = [add("DEC-00003", { title: "mine" }), status("DEC-00001", "Proposed")];
   const fresh = D.replay(base2, [add("DEC-00003", { title: "theirs", by: "other" })]).text;
-  const r = resume(MARK({ g: 2 }), "c2", "diverged", { g: ops }, { g: fresh });
+  const r = resume(MARK({ g: ops }), "c2", "diverged", { g: ops }, { g: fresh });
   assert.equal(r.ops.g, ops);
   assert.deepEqual(r.files.g.renumbered, { "DEC-00003": "DEC-00004" });
   assert.deepEqual(D.parse(r.files.g.text).rows.map((x) => x.title), ["X", "Y", "theirs", "mine"]);
@@ -421,7 +422,7 @@ test("settle: not landed: every op stays and is applied, the taken code is renum
 test("settle: the branch still at the parent (or a stale read): resend the same commit, then landed", () => {
   const ops = [add("DEC-00003"), status("DEC-00001", "Proposed")];
   const later = [status("DEC-00002", "Proposed")];
-  const mark = MARK({ g: 2 });
+  const mark = MARK({ g: ops });
   const first = D.settle(mark, "c0", undefined, { g: ops.concat(later) });
   assert.equal(first.verdict, "resend");
   assert.equal(first.ops.g.length, 3);
@@ -435,7 +436,7 @@ test("settle: the branch still at the parent (or a stale read): resend the same 
 test("settle: a failed compare or head read: undecided, nothing changes", () => {
   const ops = [add("DEC-00003"), status("DEC-00001", "Proposed")];
   const drafts = { g: ops };
-  [D.settle(MARK({ g: 2 }), "c5", new Error("500"), drafts), D.settle(MARK({ g: 2 }), new Error("offline"), undefined, drafts)].forEach((s) => {
+  [D.settle(MARK({ g: ops }), "c5", new Error("500"), drafts), D.settle(MARK({ g: ops }), new Error("offline"), undefined, drafts)].forEach((s) => {
     assert.equal(s.verdict, "undecided");
     assert.equal(s.ops.g, ops);
     assert.equal(ops.length, 2);
@@ -444,7 +445,7 @@ test("settle: a failed compare or head read: undecided, nothing changes", () => 
 
 test("settle: a file of the mark with no draft any more, and a draft that is not in the mark", () => {
   const other = [status("DEC-00002", "Proposed")];
-  const s = D.settle(MARK({ g: 2, gone: 1 }), "c1", undefined, { h: other });
+  const s = D.settle(MARK({ g: [add("DEC-00003"), status("DEC-00001", "Proposed")], gone: [add("DEC-00004")] }), "c1", undefined, { h: other });
   assert.equal(s.verdict, "landed");
   assert.deepEqual(Object.keys(s.ops), ["h"]);
   assert.equal(s.ops.h.length, 1);
@@ -454,12 +455,48 @@ test("settle: ops added after the mark stay in each verdict", () => {
   const sent = [add("DEC-00003"), add("DEC-00004")];
   const later = [status("DEC-00003", "Proposed"), moveOp("DEC-00004", "A", "t2")];
   const drafts = { g: sent.concat(later) };
-  const m = MARK({ g: 2 });
+  const m = MARK({ g: sent });
   assert.deepEqual(D.settle(m, "c1", undefined, drafts).ops.g, later);
   assert.deepEqual(D.settle(m, "c3", "ahead", drafts).ops.g, later);
   assert.equal(D.settle(m, "c3", "diverged", drafts).ops.g.length, 4);
   assert.equal(D.settle(m, "c0", undefined, drafts).ops.g.length, 4);
   assert.equal(D.settle(m, "c3", new Error("x"), drafts).ops.g.length, 4);
+});
+
+test("settle: behind is a stale read of the ref, not proof: undecided, no op replayed, no second row", () => {
+  // Another person committed h1 on h0; the save c1 on h1 went in, its answer was lost; the next head read is the stale h0.
+  const ops = [add("DEC-00003", { title: "mine" }), status("DEC-00003", "Proposed")];
+  const commit = D.replay(base2, ops).text;
+  const mark = { sha: "c1", parent: "h1", files: JSON.parse(JSON.stringify({ g: ops })) };
+  const stale = D.settle(mark, "h0", "behind", { g: ops });
+  assert.equal(stale.verdict, "undecided");
+  assert.equal(stale.ops.g, ops);
+  // Replayed on the commit, the ops would add the row a second time.
+  assert.deepEqual(codes(D.rebase(commit, ops, { max: 0 }).text), ["DEC-00001", "DEC-00002", "DEC-00003", "DEC-00004"]);
+  // The next good read settles it: landed, one row.
+  const r = resume(mark, "c1", undefined, { g: ops }, { g: commit });
+  assert.equal(r.verdict, "landed");
+  assert.deepEqual(r.ops.g, []);
+  assert.deepEqual(codes(r.files.g.text), ["DEC-00001", "DEC-00002", "DEC-00003"]);
+});
+
+test("settle: landed, the draft was discarded and made again: none of its ops is dropped", () => {
+  const sent = [add("DEC-00003", { title: "mine" }), status("DEC-00003", "Proposed")];
+  const commit = D.replay(base2, sent).text;
+  const mark = MARK({ g: sent });
+  // A new op after the discard: it stays and is saved.
+  const later = [status("DEC-00002", "Need Decision")];
+  const r = resume(mark, "c1", undefined, { g: later }, { g: commit });
+  assert.equal(r.verdict, "landed");
+  assert.deepEqual(r.ops.g, later);
+  assert.deepEqual(D.parse(r.files.g.text).rows.map((x) => x.status), ["Undecided", "Need Decision", "Proposed"]);
+  // Other first ops, as many as were sent or more: none dropped.
+  const other = [status("DEC-00001", "Proposed"), status("DEC-00002", "Proposed"), moveOp("DEC-00002", "A", "t2")];
+  assert.equal(D.settle(mark, "c1", undefined, { g: other }).ops.g, other);
+  // The same row added again by hand: the person's new action, a new row with a new code.
+  const again = [add("DEC-00003", { title: "mine again" })];
+  const r2 = resume(mark, "c1", undefined, { g: again }, { g: commit });
+  assert.deepEqual(codes(r2.files.g.text), ["DEC-00001", "DEC-00002", "DEC-00003", "DEC-00004"]);
 });
 
 test("rebase: a code only looks like a code in a description, reason and review: it stays", () => {

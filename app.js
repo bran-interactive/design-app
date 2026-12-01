@@ -274,6 +274,29 @@
     return "Could not read " + S.decFail.join(", ") + "; try again.";
   }
 
+  // A Save refused because the last save could not be checked (a read keeps failing): check again, or discard every
+  // decisions draft with the mark. With no decisions ops left, nothing can go twice; the drafts of other files stay.
+  function showUnchecked() {
+    const url = "https://github.com/" + C.repo + "/commit/" + S.mark.sha;
+    const box = openDialog("The last save could not be checked", "<p>Your last save of decision changes got no answer, and GitHub cannot tell now whether it went in. Until it can, your decision changes are not sent again: sent twice, they would add the same rows twice.</p><p><a href=\"" + esc(url) + "\" target=\"_blank\" rel=\"noopener\">The commit of that save</a></p><div class=\"row\"><button id=\"markCheck\" type=\"button\">Check again</button><button id=\"markDiscard\" type=\"button\">Discard my pending decision changes</button></div>");
+    $("#markCheck", box).addEventListener("click", async () => {
+      closeDialog();
+      await openSave();
+      if (!S.mark && $("#dialog").hidden) toast("The last save is checked. Nothing to save.");
+    });
+    $("#markDiscard", box).addEventListener("click", async () => {
+      if (!confirm("Discard all your unsaved decision changes? The changes of other files stay.")) return;
+      const before = JSON.stringify(S.drafts), mark = S.mark;
+      Object.keys(S.drafts).filter(isDecisions).forEach((p) => { delete S.drafts[p]; });
+      S.mark = null;
+      if (!storeDrafts() || !storeMark()) { S.drafts = JSON.parse(before); S.mark = mark; storeDrafts(); storeMark(); return; }
+      closeDialog();
+      await refreshDecisions();
+      refreshSave();
+      reopen();
+    });
+  }
+
   async function openSave() {
     if (S.busy) return;
     if (S.mark) {
@@ -288,6 +311,7 @@
       if (notes.some((x) => x.dropped.length || Object.keys(x.renumbered).length)) { tellRebase(notes, false); refreshSave(); return; }
     }
     const unread = unreadDecisions();
+    if (unread && S.mark) { showUnchecked(); return; }
     if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
     const list = await refreshSave();
     const real = list.filter((x) => x.kind !== "error");
@@ -368,6 +392,7 @@
         if (head.commit !== S.head.commit || S.mark) notes = await loadTree(head);
         else { notes = await rebaseDecisions(); await refreshDecisions(); }
         const unread = unreadDecisions();
+        if (unread && S.mark) { showUnchecked(); return; }
         if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
         if (notes.some((n) => n.dropped.length)) { tellRebase(notes, true); return; }
         notes.forEach((n) => Object.keys(n.renumbered).forEach((c) => moved.push(c + " is now " + n.renumbered[c])));
@@ -380,7 +405,7 @@
           ? { path: x.path, mode: "100644", type: "blob", sha: null }
           : { path: x.path, mode: (S.files.get(x.path) || {}).mode || "100644", type: "blob", content: x.text });
         const files = {}, paths = [];
-        list.forEach((x) => { if (x.ops && x.ops.length) files[x.path] = x.ops.length; else paths.push(x.path); });
+        list.forEach((x) => { if (x.ops && x.ops.length) files[x.path] = x.ops; else paths.push(x.path); });
         try {
           // The commit object first: the branch does not show it yet.
           const saved = await S.gh.makeCommit(S.head, entries, message || defaultMessage(list));
@@ -470,7 +495,8 @@
     if (res.verdict !== "landed" && res.verdict !== "not landed") return;
     const before = JSON.stringify(S.drafts);
     if (res.verdict === "landed") {
-      Object.keys(mark.files).forEach((p) => { if (ops[p]) { S.drafts[p].ops = res.ops[p]; delete S.drafts[p].seed; } });
+      // A draft that does not start with the ops sent (discarded, then made again) stays as it is.
+      Object.keys(mark.files).forEach((p) => { if (ops[p] && res.ops[p].length !== ops[p].length) { S.drafts[p].ops = res.ops[p]; delete S.drafts[p].seed; } });
       Object.keys(sent).forEach((p) => {
         const d = S.drafts[p];
         if (d && !d.ops && (d.deleted ? sent[p] === null : d.text === sent[p])) delete S.drafts[p];

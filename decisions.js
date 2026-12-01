@@ -206,23 +206,25 @@
     return { data, text: serialize(data), ops: kept, dropped };
   }
 
-  // The verdict on a save whose answer was lost. mark = { sha, parent, files: { path: number of ops sent } }: the commit of the
+  // The verdict on a save whose answer was lost. mark = { sha, parent, files: { path: ops sent } }: the commit of the
   // save, its parent and the ops drafts it carried. head = the sha of the branch now, or an Error when the read failed.
   // compare = the status of GitHub's compare of mark.sha...head ("ahead", "identical", "behind", "diverged"), or an Error,
   // or undefined when not asked. ops = { path: ops of the draft now }.
-  // landed: the commit is in the history of head; the first ops of each file of the mark are dropped, later ops stay.
-  // resend: the branch is still at the parent: move it to the same commit again. not landed: every op stays.
-  // undecided: a read failed; nothing changes.
+  // landed: the commit is in the history of head; a draft that starts with the ops sent loses them, later ops stay; a draft
+  // that does not start with them (discarded, rebuilt) keeps every op. resend: the branch is still at the parent: move it to
+  // the same commit again. not landed: every op stays. undecided: a read failed, or the head read is older than a ref the app
+  // saw (behind: the branch only moves forward); nothing changes.
   function settle(mark, head, compare, ops) {
     let verdict;
     if (typeof head !== "string") verdict = "undecided";
     else if (head === mark.sha) verdict = "landed";
     else if (head === mark.parent) verdict = "resend";
     else if (compare === "ahead" || compare === "identical") verdict = "landed";
-    else if (compare === "behind" || compare === "diverged") verdict = "not landed";
+    else if (compare === "diverged") verdict = "not landed";
     else verdict = "undecided";
+    const sentFirst = (sent, now) => Array.isArray(sent) && JSON.stringify(now.slice(0, sent.length)) === JSON.stringify(sent);
     const out = {};
-    Object.keys(ops).forEach((p) => { out[p] = verdict === "landed" ? ops[p].slice(Math.min(mark.files[p] || 0, ops[p].length)) : ops[p]; });
+    Object.keys(ops).forEach((p) => { out[p] = verdict === "landed" && sentFirst(mark.files[p], ops[p]) ? ops[p].slice(mark.files[p].length) : ops[p]; });
     return { verdict, ops: out };
   }
 
