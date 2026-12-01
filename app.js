@@ -30,8 +30,7 @@
   function name(p) { return p.slice(p.lastIndexOf("/") + 1); }
   function folderOf(p) { return p.slice(0, p.lastIndexOf("/") + 1); }
   function visible(p) { return !C.hidden.some((h) => p.startsWith(h)) && !p.split("/").some((s) => s.startsWith(".")); }
-  // The repo and the branch are one folder of the URL: tabs on other branches share the cache, not its entries.
-  function filesUrl(p) { return new URL("files/" + encodeURIComponent(C.repo + "@" + C.branch) + "/" + p.split("/").map(encodeURIComponent).join("/"), location.href).href; }
+  function filesUrl(p) { return Live.fileUrl(location.href, C.repo, C.branch, p); }
   function resolve(base, rel) {
     const u = new URL(rel, "https://repo.invalid/" + base);
     return u.origin === "https://repo.invalid" ? decodeURIComponent(u.pathname.slice(1)) : null;
@@ -446,7 +445,7 @@
           await S.gh.moveRef(saved.commit);
           if (S.mark && S.mark.sha === saved.commit) closeMark(S.mark, saved.commit, undefined, {});
           list.forEach((x) => {
-            if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); if (S.drafts[x.path] && !S.drafts[x.path].deleted && S.drafts[x.path].text === x.draft) delete S.drafts[x.path]; }
+            if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); if (Save.sentDraft(S.drafts[x.path], x.draft)) delete S.drafts[x.path]; }
             else if (S.drafts[x.path] && (S.drafts[x.path].deleted ? x.kind === "deleted" : S.drafts[x.path].text === x.text)) delete S.drafts[x.path];
           });
           storeDrafts();
@@ -531,12 +530,12 @@
   }
 
   // A load that a later load passed returns no notes and changes nothing: its tree can be older.
-  let treeSeq = 0;
+  const treeLoad = Save.newest();
   async function loadTree(head) {
-    const seq = ++treeSeq;
+    const current = treeLoad();
     head = (await settleMark()) || head;
     const files = await S.gh.tree(head.tree);
-    if (seq !== treeSeq) return [];
+    if (!current()) return [];
     S.head = head;
     S.files = files;
     $("#headLink").textContent = C.branch + " @ " + head.commit.slice(0, 7);
@@ -547,9 +546,9 @@
     return notes;
   }
 
-  let decSeq = 0;
+  const decRefresh = Save.newest();
   async function refreshDecisions() {
-    const seq = ++decSeq;
+    const current = decRefresh();
     const games = [];
     for (const p of allPaths().filter(isDecisions)) {
       let data = null, codes = [], error = null;
@@ -561,7 +560,7 @@
       games.push({ game: gameOf(p), path: p, data, codes, error });
     }
     // A later refresh read newer texts: this one writes nothing.
-    if (seq !== decSeq) return;
+    if (!current()) return;
     const index = new Map();
     games.forEach((g) => { if (g.data) Decisions.views(g.data).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
     S.dec = { games, index };
@@ -586,9 +585,9 @@
   // on the fresh files, with one code sequence for all games; carry new codes into the other unsaved drafts.
   // Each tree that loadTree installs starts a rebase at once: a rebase that a later one passed read older files and
   // writes nothing (its d.base would come from the newer S.files).
-  let rebaseSeq = 0;
+  const rebase = Save.newest();
   async function rebaseDecisions() {
-    const seq = ++rebaseSeq;
+    const current = rebase();
     const notes = [];
     // The last save is not settled: a rebase now could send its ops a second time. No draft changes.
     if (S.mark) return notes;
@@ -612,7 +611,7 @@
         failed.push(p);
       }
     }
-    if (seq !== rebaseSeq) return notes;
+    if (!current()) return notes;
     // One file that cannot be read: the taken codes would be incomplete, so no draft changes.
     if (failed.length) { S.decFail = failed; return notes; }
     let res;
@@ -1833,16 +1832,11 @@
     await swReady;
     const cache = await caches.open("design-files");
     const paths = allPaths().filter((p) => p.startsWith(folder));
-    const now = new Set(paths.map(filesUrl)), under = filesUrl(folder);
-    const gone = (await cache.keys()).filter((r) => r.url.startsWith(under) && !now.has(r.url));
-    await Promise.all(gone.map((r) => cache.delete(r)).concat(paths.map((p) => cacheFile(cache, p))));
+    const gone = Live.staleEntries((await cache.keys()).map((r) => r.url), paths.map(filesUrl), filesUrl(folder));
+    await Promise.all(gone.map((u) => cache.delete(u)).concat(paths.map((p) => cacheFile(cache, p))));
   }
 
-  function scriptsOf(text) {
-    const scripts = [];
-    text.replace(/<script\b[\s\S]*?<\/script>/gi, (m, at) => { scripts.push([at, at + m.length]); return m; });
-    return scripts;
-  }
+  const { scriptsOf, cellsOf, CELL_BREAKERS, versionOf } = Live;
 
   function tagsOf(text) {
     const scripts = scriptsOf(text);
@@ -1864,48 +1858,9 @@
     return out;
   }
 
-  // The elements of an HTML source whose text the page can edit (th, td, caption, h1 to h6), not those in a <script>
-  // and not the state holders. end: the end of the opening tag.
-  function cellsOf(text) {
-    const scripts = scriptsOf(text);
-    const re = /<(th|td|caption|h[1-6])(\s[^>]*)?>/gi;
-    const out = [];
-    let m;
-    while ((m = re.exec(text))) {
-      if (scripts.some(([a, b]) => m.index >= a && m.index < b) || /\bclass="state"/.test(m[2] || "")) continue;
-      out.push({ end: m.index + m[0].length, name: m[1].toLowerCase() });
-    }
-    return out;
-  }
-
-  const CELL_BREAKERS = /<\/?(?:td|th|tr|table|caption|h[1-6])|<script|class="state"/i;
-  // The editable source of the n-th cell: its inner source up to a state holder in it (the holder stays). Null when
-  // the structure cannot be read.
-  function cellPart(text, n) {
-    const c = cellsOf(text)[n];
-    if (!c) return null;
-    const re = new RegExp("<(/?)" + c.name + "\\b[^>]*>", "gi");
-    re.lastIndex = c.end;
-    let depth = 1, m;
-    while (depth && (m = re.exec(text))) depth += m[1] ? -1 : 1;
-    if (depth) return null;
-    const inner = text.slice(c.end, m.index);
-    const holder = inner.indexOf("<span class=\"state\">");
-    const part = holder < 0 ? inner : inner.slice(0, holder);
-    if (CELL_BREAKERS.test(part)) return null;
-    return { at: c.end, text: part };
-  }
-
-  // A short hash of a source: the frame of a live page gets the one of the source it shows.
-  function versionOf(text) {
-    let h = 2166136261;
-    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
-    return (h >>> 0).toString(36) + "." + text.length;
-  }
-
   async function cellSource(p, n, version) {
     const text = await currentText(p);
-    const c = text === null || versionOf(text) !== version ? null : cellPart(text, n);
+    const c = text === null ? null : Live.cellAt(text, n, version);
     if (!c) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
     return c.text;
   }
@@ -1915,11 +1870,7 @@
     if (typeof after !== "string") throw new Error("The new text is not a text.");
     const bad = CELL_BREAKERS.exec(after);
     if (bad) throw new Error("The text cannot hold " + bad[0] + ": it would break the table or the page. Write it without.");
-    return editSource(p, (text) => {
-      const c = versionOf(text) === version ? cellPart(text, n) : null;
-      if (!c || c.text !== before) return null;
-      return text.slice(0, c.at) + after + text.slice(c.at + before.length);
-    });
+    return editSource(p, (text) => Live.setCell(text, n, before, after, version));
   }
 
   // A double-quoted string field of a data line (key quoted in a JSON-style line, else unquoted): where its literal is.

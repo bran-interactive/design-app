@@ -3,8 +3,7 @@
   try { app = window.top !== window && window.top.DesignApp; } catch (e) { app = null; }
   if (!app) return;
   const root = new URL("files/", window.top.location.href).href;
-  const rest = location.href.split(/[?#]/)[0].slice(root.length);
-  const here = decodeURIComponent(rest.slice(rest.indexOf("/") + 1));
+  const here = window.top.Live.pathOfFile(root, location.href);
   const folder = here.slice(0, here.lastIndexOf("/") + 1);
   // The version of the source that this document shows: its data-cell-at numbers count in that source.
   let version = document.currentScript && document.currentScript.getAttribute("data-version");
