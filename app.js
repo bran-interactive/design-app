@@ -150,6 +150,7 @@
     for (const L of C.liveValues) {
       const raw = readValues(L);
       if (!raw || raw === "{}") continue;
+      const draft = S.drafts[L.output] && !S.drafts[L.output].deleted ? S.drafts[L.output].text : null;
       const code = await Promise.all(L.scripts.map(currentText));
       if (code.some((c) => c === null)) continue;
       const w = {};
@@ -159,7 +160,7 @@
         const store = w[L.store];
         const changed = store.status().changed;
         if (!changed.length) continue;
-        out.push({ path: L.output, kind: "values", text: store.exportText(), names: changed, chips: !!S.drafts[L.output], live: L, raw });
+        out.push({ path: L.output, kind: "values", text: store.exportText(), names: changed, chips: !!S.drafts[L.output], live: L, raw, draft });
       } catch (err) {
         out.push({ path: L.output, kind: "error", names: [], live: L, error: err.message });
       }
@@ -430,7 +431,7 @@
           await S.gh.moveRef(saved.commit);
           if (S.mark && S.mark.sha === saved.commit) closeMark(S.mark, saved.commit, undefined, {});
           list.forEach((x) => {
-            if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); delete S.drafts[x.path]; }
+            if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); if (S.drafts[x.path] && !S.drafts[x.path].deleted && S.drafts[x.path].text === x.draft) delete S.drafts[x.path]; }
             else if (S.drafts[x.path] && (S.drafts[x.path].deleted ? x.kind === "deleted" : S.drafts[x.path].text === x.text)) delete S.drafts[x.path];
           });
           storeDrafts();
