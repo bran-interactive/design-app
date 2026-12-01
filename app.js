@@ -72,8 +72,10 @@
     try {
       if (Object.keys(S.drafts).length) localStorage.setItem(DRAFTS, JSON.stringify(S.drafts));
       else localStorage.removeItem(DRAFTS);
+      return true;
     } catch (e) {
       toast("This device has no room for more unsaved changes. Save now.");
+      return false;
     }
   }
 
@@ -332,6 +334,7 @@
   }
 
   async function doSave(message) {
+    let last = "";
     S.busy = true;
     refreshSave();
     try {
@@ -354,8 +357,15 @@
           ? { path: x.path, mode: "100644", type: "blob", sha: null }
           : { path: x.path, mode: (S.files.get(x.path) || {}).mode || "100644", type: "blob", content: x.text });
         // Record how many ops this save sends: if the answer is lost, the next rebase can tell whether the save went in.
-        list.forEach((x) => { const d = S.drafts[x.path]; if (x.ops && x.ops.length && d && d.ops && !d.deleted) d.sent = d.ops.length; });
-        storeDrafts();
+        const marked = [];
+        list.forEach((x) => { const d = S.drafts[x.path]; if (x.ops && x.ops.length && d && d.ops && !d.deleted) { d.sent = d.ops.length; marked.push(d); } });
+        // Without the stored mark a lost answer plus a reload would add the same rows again: do not send.
+        if (!storeDrafts() && marked.length) {
+          marked.forEach((d) => { delete d.sent; });
+          last = "Not saved: this browser could not store the save mark. Free some site storage and press Save again.";
+          toast(last);
+          return;
+        }
         try {
           const saved = await S.gh.commitChanges(S.head, entries, message || defaultMessage(list));
           list.forEach((x) => {
@@ -378,7 +388,9 @@
     } finally {
       S.busy = false;
       if ($("#commit")) $("#commit").disabled = false;
-      refreshSave();
+      // The refresh stores the drafts again and can toast over the message.
+      const done = refreshSave();
+      if (last) done.then(() => toast(last));
     }
   }
 
