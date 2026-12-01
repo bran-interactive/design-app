@@ -3,7 +3,8 @@
   try { app = window.top !== window && window.top.DesignApp; } catch (e) { app = null; }
   if (!app) return;
   const root = new URL("files/", window.top.location.href).href;
-  const here = decodeURIComponent(location.href.split(/[?#]/)[0].slice(root.length));
+  const rest = location.href.split(/[?#]/)[0].slice(root.length);
+  const here = decodeURIComponent(rest.slice(rest.indexOf("/") + 1));
   const folder = here.slice(0, here.lastIndexOf("/") + 1);
   // The paint of this document (its own or that of a parent frame) calls it: each holder that can change gets its button.
   if (app.setStateLinks) document.__decLinks = links;

@@ -30,7 +30,8 @@
   function name(p) { return p.slice(p.lastIndexOf("/") + 1); }
   function folderOf(p) { return p.slice(0, p.lastIndexOf("/") + 1); }
   function visible(p) { return !C.hidden.some((h) => p.startsWith(h)) && !p.split("/").some((s) => s.startsWith(".")); }
-  function filesUrl(p) { return new URL("files/" + p.split("/").map(encodeURIComponent).join("/"), location.href).href; }
+  // The repo and the branch are one folder of the URL: tabs on other branches share the cache, not its entries.
+  function filesUrl(p) { return new URL("files/" + encodeURIComponent(C.repo + "@" + C.branch) + "/" + p.split("/").map(encodeURIComponent).join("/"), location.href).href; }
   function resolve(base, rel) {
     const u = new URL(rel, "https://repo.invalid/" + base);
     return u.origin === "https://repo.invalid" ? decodeURIComponent(u.pathname.slice(1)) : null;
