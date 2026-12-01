@@ -419,6 +419,14 @@
           if (Object.keys(files).length) {
             // The mark of this commit: if the answer of the branch move is lost, GitHub can tell later whether it went in.
             // Without the stored mark a lost answer plus a reload would add the same rows again: do not send.
+            // A stored mark here is the open save of another tab: replaced, its ops could not be settled and would go again.
+            let open = null;
+            try { open = localStorage.getItem(MARK); } catch (e) { open = null; }
+            if (open) {
+              last = "Not saved: another tab is saving decision changes. Press Save again.";
+              toast(last);
+              return;
+            }
             S.mark = { sha: saved.commit, parent: S.head.commit, tree: saved.tree, files, paths };
             if (!storeMark()) {
               S.mark = null;
