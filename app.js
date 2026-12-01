@@ -30,7 +30,7 @@
   function name(p) { return p.slice(p.lastIndexOf("/") + 1); }
   function folderOf(p) { return p.slice(0, p.lastIndexOf("/") + 1); }
   function visible(p) { return !C.hidden.some((h) => p.startsWith(h)) && !p.split("/").some((s) => s.startsWith(".")); }
-  function filesUrl(p) { return new URL("files/" + p.split("/").map(encodeURIComponent).join("/"), location.href).href; }
+  function filesUrl(p) { return Live.fileUrl(location.href, C.repo, C.branch, p); }
   function resolve(base, rel) {
     const u = new URL(rel, "https://repo.invalid/" + base);
     return u.origin === "https://repo.invalid" ? decodeURIComponent(u.pathname.slice(1)) : null;
@@ -150,6 +150,7 @@
     for (const L of C.liveValues) {
       const raw = readValues(L);
       if (!raw || raw === "{}") continue;
+      const draft = S.drafts[L.output] && !S.drafts[L.output].deleted ? S.drafts[L.output].text : null;
       const code = await Promise.all(L.scripts.map(currentText));
       if (code.some((c) => c === null)) continue;
       const w = {};
@@ -159,7 +160,7 @@
         const store = w[L.store];
         const changed = store.status().changed;
         if (!changed.length) continue;
-        out.push({ path: L.output, kind: "values", text: store.exportText(), names: changed, chips: !!S.drafts[L.output], live: L, raw });
+        out.push({ path: L.output, kind: "values", text: store.exportText(), names: changed, chips: !!S.drafts[L.output], live: L, raw, draft });
       } catch (err) {
         out.push({ path: L.output, kind: "error", names: [], live: L, error: err.message });
       }
@@ -205,10 +206,10 @@
     S.pending = list;
     const n = list.filter((x) => x.kind !== "error").length;
     const btn = $("#save");
-    btn.disabled = !n || S.busy;
-    btn.textContent = S.busy ? "Saving..." : n ? "Save (" + n + ")" : "Saved";
-    btn.classList.toggle("dirty", n > 0);
-    document.title = (n ? "* " : "") + C.title;
+    btn.disabled = !list.length || S.busy;
+    btn.textContent = S.busy ? "Saving..." : n ? "Save (" + n + ")" : list.length ? "Cannot save" : "Saved";
+    btn.classList.toggle("dirty", list.length > 0);
+    document.title = (list.length ? "* " : "") + C.title;
     document.querySelectorAll("#files a[data-path]").forEach((a) => {
       const p = a.getAttribute("data-path");
       const f = folderOf(p);
@@ -319,7 +320,7 @@
     if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
     const list = await refreshSave();
     const real = list.filter((x) => x.kind !== "error");
-    if (!real.length) return;
+    if (!list.length) return;
     const badge = { new: "new", edited: "changed", deleted: "deleted", values: "values", error: "error" };
     const items = list.map((x, i) => {
       const body = x.kind === "error"
@@ -327,15 +328,16 @@
         : diffHtml(x.before, x.text);
       return "<details class=\"change\"" + (list.length <= 3 ? " open" : "") + "><summary><span class=\"badge " + x.kind + "\">" + badge[x.kind] + "</span> <span class=\"cpath\">" + esc(x.path) + "</span> <span class=\"stat\">" + (x.kind === "error" ? "" : esc(statOf(x))) + "</span> <button type=\"button\" class=\"link\" data-discard=\"" + i + "\">Discard</button></summary>" + body + "</details>";
     }).join("");
-    const box = openDialog("Save " + summary(real) + " in one commit", "<div class=\"changes\">" + items + "</div><label class=\"msg\">Commit message<textarea id=\"commitMsg\" rows=\"6\"></textarea></label><div class=\"row\"><button id=\"commit\" type=\"button\" class=\"save dirty\">Save</button></div>");
+    const box = openDialog(real.length ? "Save " + summary(real) + " in one commit" : "Changes that cannot be saved", "<div class=\"changes\">" + items + "</div>" + (real.length ? "<label class=\"msg\">Commit message<textarea id=\"commitMsg\" rows=\"6\"></textarea></label><div class=\"row\"><button id=\"commit\" type=\"button\" class=\"save dirty\">Save</button></div>" : ""));
     const auto = defaultMessage(real);
-    $("#commitMsg", box).value = auto;
+    if (real.length) $("#commitMsg", box).value = auto;
     box.querySelectorAll("[data-discard]").forEach((b) => b.addEventListener("click", (e) => {
       e.preventDefault();
       const x = list[Number(b.getAttribute("data-discard"))];
       if (!confirm("Discard the unsaved change of " + x.path + "?")) return;
       discard(x).then(() => { closeDialog(); refreshSave().then((l) => { if (l.length) openSave(); }); reopen(); });
     }));
+    if (!real.length) return;
     $("#commit", box).addEventListener("click", (e) => {
       if (e.currentTarget.disabled) return;
       e.currentTarget.disabled = true;
@@ -345,6 +347,7 @@
   }
 
   async function discard(x) {
+    if (S.cleanup) { S.cleanup(); S.cleanup = null; }
     if (x.kind === "values" || x.kind === "error") {
       try { localStorage.removeItem(x.live.key); } catch (e) { return; }
       delete S.drafts[x.path];
@@ -376,6 +379,7 @@
     }));
     box.querySelectorAll("[data-theirs]").forEach((b) => b.addEventListener("click", () => {
       const x = list[Number(b.getAttribute("data-theirs"))];
+      if (S.cleanup) { S.cleanup(); S.cleanup = null; }
       delete S.drafts[x.path];
       storeDrafts();
       b.closest(".conflict").remove();
@@ -394,7 +398,12 @@
         const head = await S.gh.head();
         let notes;
         if (head.commit !== S.head.commit || S.mark) notes = await loadTree(head);
-        else { notes = await rebaseDecisions(); await refreshDecisions(); }
+        else {
+          notes = await rebaseDecisions();
+          await refreshDecisions();
+          // A load that began before this Save installed another tree: its rebase passed this one; go again on it.
+          if (S.head.commit !== head.commit) continue;
+        }
         const unread = unreadDecisions();
         if (unread && S.mark) { showUnchecked(); return; }
         if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
@@ -416,6 +425,14 @@
           if (Object.keys(files).length) {
             // The mark of this commit: if the answer of the branch move is lost, GitHub can tell later whether it went in.
             // Without the stored mark a lost answer plus a reload would add the same rows again: do not send.
+            // A stored mark here is the open save of another tab: replaced, its ops could not be settled and would go again.
+            let open = null;
+            try { open = localStorage.getItem(MARK); } catch (e) { open = null; }
+            if (open) {
+              last = "Not saved: another tab is saving decision changes. Press Save again.";
+              toast(last);
+              return;
+            }
             S.mark = { sha: saved.commit, parent: S.head.commit, tree: saved.tree, files, paths };
             if (!storeMark()) {
               S.mark = null;
@@ -428,14 +445,15 @@
           await S.gh.moveRef(saved.commit);
           if (S.mark && S.mark.sha === saved.commit) closeMark(S.mark, saved.commit, undefined, {});
           list.forEach((x) => {
-            if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); delete S.drafts[x.path]; }
+            if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); if (Save.sentDraft(S.drafts[x.path], x.draft)) delete S.drafts[x.path]; }
             else if (S.drafts[x.path] && (S.drafts[x.path].deleted ? x.kind === "deleted" : S.drafts[x.path].text === x.text)) delete S.drafts[x.path];
           });
           storeDrafts();
-          await loadTree(saved);
+          let shown = true;
+          try { await loadTree(saved); } catch (e) { shown = false; }
           closeDialog();
-          toast("Saved " + summary(list) + " (" + saved.commit.slice(0, 7) + ")." + (moved.length ? " Another save took codes first: " + moved.join(", ") + "." : ""));
-          reopen();
+          toast("Saved " + summary(list) + " (" + saved.commit.slice(0, 7) + ")." + (moved.length ? " Another save took codes first: " + moved.join(", ") + "." : "") + (shown ? "" : " The view could not load the save: load the page again."));
+          if (shown) reopen();
           return;
         } catch (err) {
           if (err.status !== 422 && err.status !== 409) throw err;
@@ -511,9 +529,13 @@
     if (!storeDrafts() || !storeMark()) { S.drafts = JSON.parse(before); S.mark = mark; storeDrafts(); storeMark(); }
   }
 
+  // A load that a later load passed returns no notes and changes nothing: its tree can be older.
+  const treeLoad = Save.newest();
   async function loadTree(head) {
+    const current = treeLoad();
     head = (await settleMark()) || head;
     const files = await S.gh.tree(head.tree);
+    if (!current()) return [];
     S.head = head;
     S.files = files;
     $("#headLink").textContent = C.branch + " @ " + head.commit.slice(0, 7);
@@ -524,7 +546,9 @@
     return notes;
   }
 
+  const decRefresh = Save.newest();
   async function refreshDecisions() {
+    const current = decRefresh();
     const games = [];
     for (const p of allPaths().filter(isDecisions)) {
       let data = null, codes = [], error = null;
@@ -535,6 +559,8 @@
       } catch (err) { error = err.message; }
       games.push({ game: gameOf(p), path: p, data, codes, error });
     }
+    // A later refresh read newer texts: this one writes nothing.
+    if (!current()) return;
     const index = new Map();
     games.forEach((g) => { if (g.data) Decisions.views(g.data).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
     S.dec = { games, index };
@@ -557,7 +583,11 @@
 
   // A decisions draft keeps its changes as ops. When the tree changes, re-apply the ops of all decisions drafts
   // on the fresh files, with one code sequence for all games; carry new codes into the other unsaved drafts.
+  // Each tree that loadTree installs starts a rebase at once: a rebase that a later one passed read older files and
+  // writes nothing (its d.base would come from the newer S.files).
+  const rebase = Save.newest();
   async function rebaseDecisions() {
+    const current = rebase();
     const notes = [];
     // The last save is not settled: a rebase now could send its ops a second time. No draft changes.
     if (S.mark) return notes;
@@ -581,6 +611,7 @@
         failed.push(p);
       }
     }
+    if (!current()) return notes;
     // One file that cannot be read: the taken codes would be incomplete, so no draft changes.
     if (failed.length) { S.decFail = failed; return notes; }
     let res;
@@ -734,6 +765,7 @@
 
   function deleteFile(p) {
     if (!confirm("Delete " + p + "? The delete is saved with the next Save.")) return;
+    if (S.cleanup) { S.cleanup(); S.cleanup = null; }
     if (S.files.has(p)) {
       S.drafts[p] = { base: S.files.get(p).sha, deleted: true };
     } else delete S.drafts[p];
@@ -1113,12 +1145,12 @@
         ta.dispatchEvent(new Event("input"));
       }
     });
-    let timer = 0;
+    let timer = 0, flushed = text || "";
     ta.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = setTimeout(() => { setDraft(p, ta.value); together.marks(renderMarkdown(ta.value, p, view)); together.fromEditor(); }, 250);
+      timer = setTimeout(() => { flushed = ta.value; setDraft(p, ta.value); together.marks(renderMarkdown(ta.value, p, view)); together.fromEditor(); }, 250);
     });
-    S.cleanup = () => { clearTimeout(timer); if (ta.value !== (text || "")) setDraft(p, ta.value); };
+    S.cleanup = () => { clearTimeout(timer); if (ta.value !== flushed) setDraft(p, ta.value); };
   }
 
   async function viewText(p, main) {
@@ -1130,12 +1162,12 @@
     const lang = Syntax.langOf(p);
     if (lang) colorEditor(ta, lang);
     fileTools(p);
-    let timer = 0;
+    let timer = 0, flushed = text || "";
     ta.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = setTimeout(() => setDraft(p, ta.value), 250);
+      timer = setTimeout(() => { flushed = ta.value; setDraft(p, ta.value); }, 250);
     });
-    S.cleanup = () => { clearTimeout(timer); if (ta.value !== (text || "")) setDraft(p, ta.value); };
+    S.cleanup = () => { clearTimeout(timer); if (ta.value !== flushed) setDraft(p, ta.value); };
   }
 
   async function viewImage(p, main) {
@@ -1433,8 +1465,9 @@
     };
     const links = async (b) => {
       const x = terms.get(Number(b.closest("tr").getAttribute("data-at")));
+      const seen = text;
       const codes = await window.DesignApp.pickDecisions({ title: "Decision links", chosen: x.codes, multiple: true });
-      if (codes) change((tx) => Glossary.setCodes(tx, x.line, codes));
+      if (codes) change((tx) => { if (tx !== seen) throw new Error("The file changed. Look again, then edit."); return Glossary.setCodes(tx, x.line, codes); });
     };
     const jump = (line) => {
       const tr = box.querySelector("tr[data-at=\"" + line + "\"]");
@@ -1799,14 +1832,11 @@
     await swReady;
     const cache = await caches.open("design-files");
     const paths = allPaths().filter((p) => p.startsWith(folder));
-    await Promise.all(paths.map((p) => cacheFile(cache, p)));
+    const gone = Live.staleEntries((await cache.keys()).map((r) => r.url), paths.map(filesUrl), filesUrl(folder));
+    await Promise.all(gone.map((u) => cache.delete(u)).concat(paths.map((p) => cacheFile(cache, p))));
   }
 
-  function scriptsOf(text) {
-    const scripts = [];
-    text.replace(/<script\b[\s\S]*?<\/script>/gi, (m, at) => { scripts.push([at, at + m.length]); return m; });
-    return scripts;
-  }
+  const { scriptsOf, cellsOf, CELL_BREAKERS, versionOf } = Live;
 
   function tagsOf(text) {
     const scripts = scriptsOf(text);
@@ -1828,55 +1858,19 @@
     return out;
   }
 
-  // The elements of an HTML source whose text the page can edit (th, td, caption, h1 to h6), not those in a <script>
-  // and not the state holders. end: the end of the opening tag.
-  function cellsOf(text) {
-    const scripts = scriptsOf(text);
-    const re = /<(th|td|caption|h[1-6])(\s[^>]*)?>/gi;
-    const out = [];
-    let m;
-    while ((m = re.exec(text))) {
-      if (scripts.some(([a, b]) => m.index >= a && m.index < b) || /\bclass="state"/.test(m[2] || "")) continue;
-      out.push({ end: m.index + m[0].length, name: m[1].toLowerCase() });
-    }
-    return out;
-  }
-
-  const CELL_BREAKERS = /<\/?(?:td|th|tr|table|caption|h[1-6])|<script|class="state"/i;
-  // The editable source of the n-th cell: its inner source up to a state holder in it (the holder stays). Null when
-  // the structure cannot be read.
-  function cellPart(text, n) {
-    const c = cellsOf(text)[n];
-    if (!c) return null;
-    const re = new RegExp("<(/?)" + c.name + "\\b[^>]*>", "gi");
-    re.lastIndex = c.end;
-    let depth = 1, m;
-    while (depth && (m = re.exec(text))) depth += m[1] ? -1 : 1;
-    if (depth) return null;
-    const inner = text.slice(c.end, m.index);
-    const holder = inner.indexOf("<span class=\"state\">");
-    const part = holder < 0 ? inner : inner.slice(0, holder);
-    if (CELL_BREAKERS.test(part)) return null;
-    return { at: c.end, text: part };
-  }
-
-  async function cellSource(p, n) {
+  async function cellSource(p, n, version) {
     const text = await currentText(p);
-    const c = text === null ? null : cellPart(text, n);
+    const c = text === null ? null : Live.cellAt(text, n, version);
     if (!c) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
     return c.text;
   }
 
   // The n-th cell: its editable source before becomes after (HTML, as typed).
-  async function setCellSource(p, n, before, after) {
+  async function setCellSource(p, n, before, after, version) {
     if (typeof after !== "string") throw new Error("The new text is not a text.");
     const bad = CELL_BREAKERS.exec(after);
     if (bad) throw new Error("The text cannot hold " + bad[0] + ": it would break the table or the page. Write it without.");
-    return editSource(p, (text) => {
-      const c = cellPart(text, n);
-      if (!c || c.text !== before) return null;
-      return text.slice(0, c.at) + after + text.slice(c.at + before.length);
-    });
+    return editSource(p, (text) => Live.setCell(text, n, before, after, version));
   }
 
   // A double-quoted string field of a data line (key quoted in a JSON-style line, else unquoted): where its literal is.
@@ -1938,7 +1932,7 @@
       last = c.end;
     });
     out = cells + out.slice(last);
-    const script = "<script src=\"" + new URL("inplace.js", location.href).href + "\"></script>";
+    const script = "<script src=\"" + new URL("inplace.js", location.href).href + "\" data-version=\"" + versionOf(text) + "\"></script>";
     const body = out.lastIndexOf("</body>");
     return body < 0 ? out + script : out.slice(0, body) + script + out.slice(body);
   }
@@ -1958,6 +1952,7 @@
     if (out === null) throw new Error("The text in " + p + " is not as the page shows it. Load the page again.");
     setDraft(p, out);
     await cacheFile(await caches.open("design-files"), p);
+    return { from: versionOf(text), to: versionOf(out) };
   }
 
   function editTag(p, n, from, to) {
@@ -2314,11 +2309,12 @@
     if (!S.gh || S.busy || document.hidden) return;
     try {
       const head = await S.gh.head();
-      if (head.commit === S.head.commit && !S.mark) return;
+      if (S.busy || (head.commit === S.head.commit && !S.mark)) return;
       const before = S.path ? (S.files.get(S.path) || {}).sha : null;
       const folder = S.path && kindOf(S.path) === "live" ? folderOf(S.path) : null;
       const old = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
       const notes = await loadTree(head);
+      if (S.busy) return;
       tellRebase(notes, false);
       const now = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
       if (notes.some((n) => n.path === S.path)) open(S.path);
