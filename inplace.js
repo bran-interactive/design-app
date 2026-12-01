@@ -200,6 +200,7 @@
           if (open && open.box === box) open = null;
           box.remove();
           el.textContent = after;
+          if (keep) el.appendChild(keep);
           el.dispatchEvent(new CustomEvent("decfield", { bubbles: true, detail: { field, value: after } }));
         }).catch((err) => {
           ok.disabled = no.disabled = false;
