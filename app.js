@@ -1819,7 +1819,9 @@
     await swReady;
     const cache = await caches.open("design-files");
     const paths = allPaths().filter((p) => p.startsWith(folder));
-    await Promise.all(paths.map((p) => cacheFile(cache, p)));
+    const now = new Set(paths.map(filesUrl)), under = filesUrl(folder);
+    const gone = (await cache.keys()).filter((r) => r.url.startsWith(under) && !now.has(r.url));
+    await Promise.all(gone.map((r) => cache.delete(r)).concat(paths.map((p) => cacheFile(cache, p))));
   }
 
   function scriptsOf(text) {
