@@ -1447,8 +1447,9 @@
     };
     const links = async (b) => {
       const x = terms.get(Number(b.closest("tr").getAttribute("data-at")));
+      const seen = text;
       const codes = await window.DesignApp.pickDecisions({ title: "Decision links", chosen: x.codes, multiple: true });
-      if (codes) change((tx) => Glossary.setCodes(tx, x.line, codes));
+      if (codes) change((tx) => { if (tx !== seen) throw new Error("The file changed. Look again, then edit."); return Glossary.setCodes(tx, x.line, codes); });
     };
     const jump = (line) => {
       const tr = box.querySelector("tr[data-at=\"" + line + "\"]");
