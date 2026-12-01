@@ -1,0 +1,50 @@
+/* Syntax colours: VS Code "Dark+". No rule changes the size of a character, so a .syntax layer
+   lies exactly under a textarea with the same font. Bold and italic only in read-only views: .syntax.rich */
+.syntax .t-comment { color: #6A9955; }
+.syntax .t-string { color: #CE9178; }
+.syntax .t-number { color: #B5CEA8; }
+.syntax .t-keyword { color: #569CD6; }
+.syntax .t-control { color: #C586C0; }
+.syntax .t-func { color: #DCDCAA; }
+.syntax .t-type { color: #4EC9B0; }
+.syntax .t-prop { color: #9CDCFE; }
+.syntax .t-regex { color: #D16969; }
+.syntax .t-punct { color: #808080; }
+.syntax .t-tag { color: #569CD6; }
+.syntax .t-attr { color: #9CDCFE; }
+.syntax .t-selector { color: #D7BA7D; }
+.syntax .t-value { color: #CE9178; }
+.syntax .t-heading { color: #569CD6; }
+.syntax .t-bold { color: #569CD6; }
+.syntax .t-italic { font-style: normal; }
+.syntax .t-code { color: #CE9178; }
+.syntax .t-link { color: #CE9178; }
+.syntax .t-url { color: #3794FF; text-decoration: underline; }
+.syntax .t-list { color: #6796E6; }
+.syntax .t-quote { color: #6A9955; }
+.syntax .t-rule { color: #808080; }
+
+.syntax.rich .t-heading,
+.syntax.rich .t-bold { font-weight: bold; }
+.syntax.rich .t-italic { font-style: italic; }
+
+/* An editor with colours (app.js colorEditor): the <pre> layer under the textarea; app.js copies the text metrics and
+   the box of the textarea onto it. .hl.on: colours on; .wait: a draw waits for a pause in typing, the plain text shows. */
+.hl { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); }
+.page:not(.editing) > .hl { display: none; }
+.hl > .editor { flex: 1 1 auto; height: auto; position: relative; }
+.hl > .editor, .hl-layer, .hl-mirror { font-kerning: none; font-variant-ligatures: none; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+.hl.on:not(.wait) > .editor { color: transparent; -webkit-text-fill-color: transparent; background: transparent; caret-color: var(--ink); }
+.hl.on:not(.wait) > .editor::selection { color: transparent; -webkit-text-fill-color: transparent; background: rgba(58, 120, 190, .45); }
+.hl-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; margin: 0; overflow: hidden; pointer-events: none; border: 0 solid transparent; background: transparent; color: var(--ink); }
+.hl:not(.on) > .hl-layer, .hl.wait > .hl-layer { display: none; }
+.hl-mirror { position: absolute; top: 0; left: 0; height: 0; overflow: hidden; display: none; visibility: hidden; pointer-events: none; border: 0 solid transparent; }
+.hl-layer, .hl-mirror { --text-inset: 0px; }
+/* iOS Safari: 3px of inner inset at the left and right of the text of a textarea. Not measured on a device. */
+@supports (-webkit-touch-callout: none) { .hl-layer, .hl-mirror { --text-inset: 3px; } }
+
+/* Markdown edit mode, side by side: each side scrolls on its own (app.js scrollTogether). */
+@media (min-width: 761px) {
+  .page.editing:not(.code) { height: 100%; grid-template-rows: minmax(0, 1fr); }
+  .page.editing:not(.code) > .md { overflow: auto; min-height: 0; }
+}
