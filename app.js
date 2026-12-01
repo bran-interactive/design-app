@@ -1114,12 +1114,12 @@
         ta.dispatchEvent(new Event("input"));
       }
     });
-    let timer = 0;
+    let timer = 0, flushed = text || "";
     ta.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = setTimeout(() => { setDraft(p, ta.value); together.marks(renderMarkdown(ta.value, p, view)); together.fromEditor(); }, 250);
+      timer = setTimeout(() => { flushed = ta.value; setDraft(p, ta.value); together.marks(renderMarkdown(ta.value, p, view)); together.fromEditor(); }, 250);
     });
-    S.cleanup = () => { clearTimeout(timer); if (ta.value !== (text || "")) setDraft(p, ta.value); };
+    S.cleanup = () => { clearTimeout(timer); if (ta.value !== flushed) setDraft(p, ta.value); };
   }
 
   async function viewText(p, main) {
@@ -1131,12 +1131,12 @@
     const lang = Syntax.langOf(p);
     if (lang) colorEditor(ta, lang);
     fileTools(p);
-    let timer = 0;
+    let timer = 0, flushed = text || "";
     ta.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = setTimeout(() => setDraft(p, ta.value), 250);
+      timer = setTimeout(() => { flushed = ta.value; setDraft(p, ta.value); }, 250);
     });
-    S.cleanup = () => { clearTimeout(timer); if (ta.value !== (text || "")) setDraft(p, ta.value); };
+    S.cleanup = () => { clearTimeout(timer); if (ta.value !== flushed) setDraft(p, ta.value); };
   }
 
   async function viewImage(p, main) {
