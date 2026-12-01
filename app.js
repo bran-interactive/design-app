@@ -432,10 +432,11 @@
             else if (S.drafts[x.path] && (S.drafts[x.path].deleted ? x.kind === "deleted" : S.drafts[x.path].text === x.text)) delete S.drafts[x.path];
           });
           storeDrafts();
-          await loadTree(saved);
+          let shown = true;
+          try { await loadTree(saved); } catch (e) { shown = false; }
           closeDialog();
-          toast("Saved " + summary(list) + " (" + saved.commit.slice(0, 7) + ")." + (moved.length ? " Another save took codes first: " + moved.join(", ") + "." : ""));
-          reopen();
+          toast("Saved " + summary(list) + " (" + saved.commit.slice(0, 7) + ")." + (moved.length ? " Another save took codes first: " + moved.join(", ") + "." : "") + (shown ? "" : " The view could not load the save: load the page again."));
+          if (shown) reopen();
           return;
         } catch (err) {
           if (err.status !== 422 && err.status !== 409) throw err;
