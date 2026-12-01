@@ -399,7 +399,12 @@
         const head = await S.gh.head();
         let notes;
         if (head.commit !== S.head.commit || S.mark) notes = await loadTree(head);
-        else { notes = await rebaseDecisions(); await refreshDecisions(); }
+        else {
+          notes = await rebaseDecisions();
+          await refreshDecisions();
+          // A load that began before this Save installed another tree: its rebase passed this one; go again on it.
+          if (S.head.commit !== head.commit) continue;
+        }
         const unread = unreadDecisions();
         if (unread && S.mark) { showUnchecked(); return; }
         if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
@@ -542,7 +547,9 @@
     return notes;
   }
 
+  let decSeq = 0;
   async function refreshDecisions() {
+    const seq = ++decSeq;
     const games = [];
     for (const p of allPaths().filter(isDecisions)) {
       let data = null, codes = [], error = null;
@@ -553,6 +560,8 @@
       } catch (err) { error = err.message; }
       games.push({ game: gameOf(p), path: p, data, codes, error });
     }
+    // A later refresh read newer texts: this one writes nothing.
+    if (seq !== decSeq) return;
     const index = new Map();
     games.forEach((g) => { if (g.data) Decisions.views(g.data).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
     S.dec = { games, index };
@@ -575,7 +584,11 @@
 
   // A decisions draft keeps its changes as ops. When the tree changes, re-apply the ops of all decisions drafts
   // on the fresh files, with one code sequence for all games; carry new codes into the other unsaved drafts.
+  // Each tree that loadTree installs starts a rebase at once: a rebase that a later one passed read older files and
+  // writes nothing (its d.base would come from the newer S.files).
+  let rebaseSeq = 0;
   async function rebaseDecisions() {
+    const seq = ++rebaseSeq;
     const notes = [];
     // The last save is not settled: a rebase now could send its ops a second time. No draft changes.
     if (S.mark) return notes;
@@ -599,6 +612,7 @@
         failed.push(p);
       }
     }
+    if (seq !== rebaseSeq) return notes;
     // One file that cannot be read: the taken codes would be incomplete, so no draft changes.
     if (failed.length) { S.decFail = failed; return notes; }
     let res;
