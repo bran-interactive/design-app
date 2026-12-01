@@ -108,6 +108,12 @@
     if (topic && Array.isArray(a.topics) && !a.topics.includes(topic)) a.topics.push(topic);
   }
 
+  // True when the area is listed with no topics: its rows have an empty topic.
+  function flatArea(data, area) {
+    const a = areaList(data).find((x) => x.name === area);
+    return !!a && !a.topics.length;
+  }
+
   function targets(row) {
     if (row.status === "Removed") return [];
     if (row.status === "Decided") return ["Removed"];
@@ -127,7 +133,7 @@
       const len = [...title].length;
       if (len < 1 || len > 60) fail("The title needs 1 to 60 characters.");
       const area = String(op.area || "").trim(), topic = String(op.topic || "").trim();
-      if (!area || !topic) fail("Give an area and a topic.");
+      if (!area || (!topic && !flatArea(data, area))) fail("Give an area and a topic.");
       const replaces = cleanCodes(op.replaces, "Replaces");
       checkReplaces(data, op.code, replaces);
       ensureArea(data, area, topic);
@@ -183,7 +189,7 @@
     }
     if (op.op === "move") {
       const area = String(op.area || "").trim(), topic = String(op.topic || "").trim();
-      if (!area || !topic) fail("Give an area and a topic.");
+      if (!area || (!topic && !flatArea(data, area))) fail("Give an area and a topic.");
       ensureArea(data, area, topic);
       Object.assign(raw, { area, topic });
       return;
@@ -315,6 +321,7 @@
       return {
         area: name,
         attention: attention(rows),
+        flat: !!area && !area.topics.length && rows.every((r) => !r.topic),
         topics: topics.map((t) => ({ topic: t, rows: sortRows(rows.filter((r) => r.topic === t)) })).filter((g) => g.rows.length)
       };
     });

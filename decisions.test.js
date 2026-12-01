@@ -356,3 +356,22 @@ test("rebaseAll: a file that does not parse is an error of that file only; its c
 test("renumberText swaps each code of the map", () => {
   assert.equal(D.renumberText("DEC-00011 and DEC-00012, DEC-00011", { "DEC-00011": "DEC-00013" }), "DEC-00013 and DEC-00012, DEC-00013");
 });
+
+test("an area with no topics is flat: add and move take an empty topic, an area with topics does not", () => {
+  const d = table([row("DEC-00001", { area: "F", topic: "" }), row("DEC-00002", { area: "F", topic: "" }), row("DEC-00003")], [{ name: "A", topics: ["t1"] }, { name: "F", topics: [] }]);
+  const s = D.sections(d);
+  assert.equal(s[1].flat, true);
+  assert.equal(s[0].flat, false);
+  assert.deepEqual(s[1].topics.map((t) => t.topic), [""]);
+  assert.deepEqual(s[1].topics[0].rows.map((r) => r.code), ["DEC-00001", "DEC-00002"]);
+  D.apply(d, add("DEC-00004", { area: "F", topic: "" }));
+  assert.equal(d.rows[3].topic, "");
+  assert.deepEqual(d.areas.find((a) => a.name === "F").topics, []);
+  D.apply(d, { op: "move", code: "DEC-00003", area: "F", topic: "" });
+  assert.equal(d.rows[2].area, "F");
+  assert.throws(() => D.apply(d, add("DEC-00005", { area: "A", topic: "" })), /area and a topic/);
+  assert.throws(() => D.apply(d, add("DEC-00005", { area: "New", topic: "" })), /area and a topic/);
+  assert.throws(() => D.apply(d, { op: "move", code: "DEC-00004", area: "A", topic: "" }), /area and a topic/);
+  d.rows.push(row("DEC-00009", { area: "F", topic: "odd" }));
+  assert.equal(D.sections(d)[1].flat, false);
+});

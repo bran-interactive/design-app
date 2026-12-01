@@ -826,7 +826,7 @@
           bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable row</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
           "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + (s.attention ? "<span class=\"count\">" + s.attention + "</span>" : ""),
-          s.topics.map((tp) => "<h3 class=\"dec-topic\">" + esc(tp.topic || "No topic") + "</h3><table class=\"dec-table\">" + thead + "<tbody>" + tp.rows.map(rowHtml).join("") + "</tbody></table>").join("") || "<p class=\"hint\">No rows.</p>",
+          s.topics.map((tp) => (s.flat ? "" : "<h3 class=\"dec-topic\">" + esc(tp.topic || "No topic") + "</h3>") + "<table class=\"dec-table\">" + thead + "<tbody>" + tp.rows.map(rowHtml).join("") + "</tbody></table>").join("") || "<p class=\"hint\">No rows.</p>",
           true, "dec-area")).join("") : "<p class=\"empty\">No decisions yet.</p>");
       fillCites();
       if (focus) focusDecision(focus);
@@ -846,7 +846,14 @@
     S.redraw = draw;
     S.cleanup = () => { S.redraw = null; };
     draw(S.focus);
-    citations().then((m) => { cites = m; if (S.redraw === draw) fillCites(); });
+    citations().then((m) => {
+      cites = m;
+      if (S.redraw !== draw) return;
+      // The cited-in cells change the row heights: keep the row in view where it was (Safari has no scroll anchoring).
+      const tr = S.focus && document.getElementById("dec-" + S.focus), top = tr && tr.getBoundingClientRect().top;
+      fillCites();
+      if (tr && top >= main.getBoundingClientRect().top && top < main.getBoundingClientRect().bottom) main.scrollTop += tr.getBoundingClientRect().top - top;
+    });
     if (S.wantAdd === p) { S.wantAdd = null; addDecision(p); }
   }
 
@@ -903,15 +910,16 @@
 
   function placeFields(data, area, topic) {
     return "<label>Area<input name=\"area\" list=\"decAreas\" required autocomplete=\"off\" value=\"" + esc(area) + "\"></label>" +
-      "<label>Topic<input name=\"topic\" list=\"decTopics\" required autocomplete=\"off\" value=\"" + esc(topic) + "\"></label>" +
+      "<label>Topic<input name=\"topic\" list=\"decTopics\" autocomplete=\"off\" value=\"" + esc(topic) + "\"></label>" +
       "<datalist id=\"decAreas\">" + Decisions.areaList(data).map((a) => "<option value=\"" + esc(a.name) + "\">").join("") + "</datalist><datalist id=\"decTopics\"></datalist>";
   }
   function wirePlace(box, data) {
-    const area = $("[name=area]", box), list = $("#decTopics", box), areas = Decisions.areaList(data);
+    const area = $("[name=area]", box), topic = $("[name=topic]", box), list = $("#decTopics", box), areas = Decisions.areaList(data);
     const fill = () => {
       const a = areas.find((x) => x.name === area.value.trim());
       const topics = a ? a.topics : [...new Set([].concat(...areas.map((x) => x.topics)))];
       list.innerHTML = topics.map((t) => "<option value=\"" + esc(t) + "\">").join("");
+      topic.required = !(a && !a.topics.length);
     };
     area.addEventListener("input", fill);
     fill();
