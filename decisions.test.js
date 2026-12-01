@@ -280,62 +280,20 @@ test("parse keeps what it does not understand; serialize writes it back as it wa
   assert.throws(() => D.parse("[1]"), /not a JSON object/);
 });
 
-test("rebase: a save that went in is skipped as a block, by the mark of the save", () => {
-  const base = D.serialize(table([row("DEC-00001"), row("DEC-00002"), row("DEC-00003")]));
-  const ops = [
-    add("DEC-00004", { title: "mine" }),
-    { op: "links", code: "DEC-00002", review: "docs/x.md" },
-    status("DEC-00001", "Proposed"),
-    status("DEC-00001", "Decided"),
-    { op: "move", code: "DEC-00003", area: "A", topic: "t2" }
-  ];
-  const saved = D.replay(base, ops);
-  assert.equal(saved.dropped.length, 0);
-  const again = D.rebase(saved.text, ops, { max: 0, changed: true, sent: 5, base });
-  assert.equal(again.text, saved.text);
-  assert.deepEqual(again.renumbered, {});
-  assert.deepEqual(again.dropped, []);
-  assert.deepEqual(again.ops, []);
-  assert.equal(again.skipped, 5);
-  const theirs = JSON.parse(saved.text);
-  theirs.rows[1].review = "docs/other.md";
-  const later = D.rebase(JSON.stringify(theirs), ops.concat([status("DEC-00002", "Proposed")]), { max: 0, changed: true, sent: 5, base });
-  assert.equal(later.dropped.length, 0);
-  assert.deepEqual(later.ops.map(D.opLabel), ["DEC-00002 to Proposed"]);
-  assert.equal(later.data.rows[1].review, "docs/other.md");
-  assert.equal(later.data.rows.length, 4);
-  // no mark: nothing is guessed, every op is applied (the add gets a new code, as the row of another person)
-  const noMark = D.rebase(saved.text, ops, { max: 0, changed: true });
-  assert.equal(noMark.skipped, 0);
-  assert.deepEqual(noMark.renumbered, { "DEC-00004": "DEC-00005" });
-});
-
-test("rebase: a same title of another person does not make the save landed", () => {
-  const base = D.serialize(table([row("DEC-00001", { review: "r" })]));
-  const remote = D.serialize(table([row("DEC-00001", { review: "r" }), row("DEC-00002", { title: "New DEC-00002", by: "other" })]));
-  const res = D.rebase(remote, [add("DEC-00002"), { op: "links", code: "DEC-00001", review: "r" }, { op: "move", code: "DEC-00001", area: "A", topic: "t1" }], { max: 0, changed: true, sent: 3, base });
-  assert.equal(res.skipped, 0);
-  assert.deepEqual(res.renumbered, { "DEC-00002": "DEC-00003" });
-  assert.deepEqual(res.data.rows.map((r) => r.code), ["DEC-00001", "DEC-00002", "DEC-00003"]);
-});
-
 const TWO = [{ name: "A", topics: ["t1", "t2"] }, { name: "B", topics: ["u"] }];
 const moveOp = (code, area, topic) => ({ op: "move", code, area, topic });
 const rb = (text, ops, o) => D.rebase(text, ops, Object.assign({ max: 0 }, o));
 
-test("rebase A: an undo is kept on an unchanged base, also with a stale mark", () => {
+test("rebase A: an undo is kept: every op given is applied", () => {
   const base = D.serialize(table([row("DEC-00001"), row("DEC-00005")], TWO));
   const moves = [moveOp("DEC-00005", "B", "u"), moveOp("DEC-00005", "A", "t1")];
-  [{}, { changed: false, sent: 2 }, { changed: true }].forEach((o) => {
-    const res = rb(base, moves, o);
-    assert.equal(res.skipped, 0);
-    assert.equal(res.ops.length, 2);
-    assert.equal(res.data.rows[1].area, "A");
-  });
-  const links = [{ op: "links", code: "DEC-00005", blockedBy: ["DEC-00001"] }, { op: "links", code: "DEC-00005", blockedBy: [] }];
-  const res = rb(base, links, { changed: false, sent: 2 });
+  const res = rb(base, moves);
   assert.equal(res.ops.length, 2);
-  assert.deepEqual(res.data.rows[1].blockedBy, []);
+  assert.equal(res.data.rows[1].area, "A");
+  const links = [{ op: "links", code: "DEC-00005", blockedBy: ["DEC-00001"] }, { op: "links", code: "DEC-00005", blockedBy: [] }];
+  const res2 = rb(base, links);
+  assert.equal(res2.ops.length, 2);
+  assert.deepEqual(res2.data.rows[1].blockedBy, []);
 });
 
 test("rebase C: same minute, an op that matches the base does not drop the ops before it", () => {
@@ -343,102 +301,165 @@ test("rebase C: same minute, an op that matches the base does not drop the ops b
   const base = D.serialize(table([row("DEC-00010", { status: "Review", review: "x", at, by: "me" }), row("DEC-00020")], TWO));
   const ops = [moveOp("DEC-00020", "B", "u"), status("DEC-00010", "Proposed", { at }), status("DEC-00010", "Review", { at, review: "x" })];
   const res = rb(base, ops);
-  assert.equal(res.skipped, 0);
   assert.equal(res.ops.length, 3);
   assert.equal(res.data.rows[1].area, "B");
   assert.equal(res.data.rows[0].status, "Review");
 });
 
-test("rebase D: a save that went in, then another person moves the row: their move stays", () => {
-  const base = D.serialize(table([row("DEC-00010")], TWO));
-  const ops = [status("DEC-00010", "Proposed", { at: "2026-12-01 14:03" }), moveOp("DEC-00010", "B", "u")];
-  const landed = D.replay(base, ops);
-  const theirs = D.parse(landed.text);
-  theirs.rows[0].area = "A";
-  theirs.rows[0].topic = "t1";
-  const res = rb(D.serialize(theirs), ops, { changed: true, sent: 2, base });
-  assert.equal(res.skipped, 2);
-  assert.deepEqual(res.ops, []);
-  assert.equal(res.data.rows[0].area, "A");
-  assert.equal(res.data.rows[0].status, "Proposed");
-});
-
-test("rebase: a landed save with later unsent ops keeps the later ops, no duplicate row", () => {
-  const base = D.serialize(table([row("DEC-00001"), row("DEC-00002"), row("DEC-00003")]));
-  const sent = [add("DEC-00004", { title: "mine" }), status("DEC-00001", "Proposed")];
-  const later = [moveOp("DEC-00003", "A", "t1"), status("DEC-00002", "Proposed")];
-  const fresh = D.replay(base, sent).text;
-  const res = rb(fresh, sent.concat(later), { changed: true, sent: 2, base });
-  assert.equal(res.skipped, 2);
-  assert.deepEqual(res.ops.map(D.opLabel), later.map(D.opLabel));
-  assert.deepEqual(res.data.rows.map((r) => r.code), ["DEC-00001", "DEC-00002", "DEC-00003", "DEC-00004"]);
-  assert.deepEqual(res.renumbered, {});
-  assert.equal(res.data.rows[1].status, "Proposed");
-});
-
-test("rebase: a save that did not go in: every op is applied, the add of a taken code is renumbered", () => {
-  const base = D.serialize(table([row("DEC-00001"), row("DEC-00002")]));
+test("rebase: every op is applied, the add of a taken code is renumbered", () => {
   const ops = [add("DEC-00003", { title: "mine" }), status("DEC-00001", "Proposed")];
   const fresh = D.serialize(table([row("DEC-00001"), row("DEC-00002", { title: "other title" }), row("DEC-00003", { title: "theirs" })]));
-  const res = rb(fresh, ops, { changed: true, sent: 2, base });
-  assert.equal(res.skipped, 0);
+  const res = rb(fresh, ops);
   assert.deepEqual(res.renumbered, { "DEC-00003": "DEC-00004" });
   assert.deepEqual(res.data.rows.map((r) => r.title), ["Row DEC-00001", "other title", "theirs", "mine"]);
   assert.equal(res.data.rows[0].status, "Proposed");
 });
 
-test("rebase: a sent prefix of links and move only: landed when the rows equal base + ops", () => {
-  const base = D.serialize(table([row("DEC-00001"), row("DEC-00002")], TWO));
-  const sent = [moveOp("DEC-00001", "B", "u"), { op: "links", code: "DEC-00002", review: "docs/x.md" }];
-  const later = [{ op: "links", code: "DEC-00001", review: "r" }];
-  const fresh = D.replay(base, sent).text;
-  const res = rb(fresh, sent.concat(later), { changed: true, sent: 2, base });
-  assert.equal(res.skipped, 2);
-  assert.deepEqual(res.ops, later);
-  assert.equal(res.data.rows[0].area, "B");
-  assert.equal(res.data.rows[0].review, "r");
-  // another person changed the row after the save: the rows differ from base + ops, so the save counts as not landed
-  const theirs = D.parse(fresh);
-  theirs.rows[1].title = "renamed";
-  const res2 = rb(D.serialize(theirs), sent.concat(later), { changed: true, sent: 2, base });
-  assert.equal(res2.skipped, 0);
-  assert.equal(res2.ops.length, 3);
+// A save whose answer was lost: the app settles the mark with what GitHub says, then rebases what is left on the fresh files.
+const MARK = (files) => ({ sha: "c1", parent: "c0", files });
+function resume(mark, head, compare, drafts, fresh) {
+  const s = D.settle(mark, head, compare, drafts);
+  if (s.verdict !== "landed" && s.verdict !== "not landed") return s;
+  const res = D.rebaseAll(Object.keys(fresh).map((p) => ({ path: p, text: fresh[p], ops: s.ops[p] || null })));
+  s.files = {};
+  res.files.forEach((f) => { s.files[f.path] = f; });
+  return s;
+}
+const T = (at) => "2026-12-01 " + at;
+const base2 = D.serialize(table([row("DEC-00001", { title: "X" }), row("DEC-00002", { title: "Y", replaces: ["DEC-00001"] })]));
+const codes = (text) => D.parse(text).rows.map((r) => r.code);
+
+test("settle: verdict from the head and the compare, exactly", () => {
+  const m = MARK({ g: 1 });
+  const v = (head, compare) => D.settle(m, head, compare, {}).verdict;
+  assert.equal(v("c1"), "landed");
+  assert.equal(v("c0"), "resend");
+  assert.equal(v("c7", "ahead"), "landed");
+  assert.equal(v("c7", "identical"), "landed");
+  assert.equal(v("c7", "diverged"), "not landed");
+  assert.equal(v("c7", "behind"), "not landed");
+  assert.equal(v("c7", new Error("500")), "undecided");
+  assert.equal(v("c7", undefined), "undecided");
+  assert.equal(v(new Error("head read failed")), "undecided");
 });
 
-test("rebase: a sent prefix of links and move only: not landed when the fresh rows are the base rows or other values", () => {
-  const base = D.serialize(table([row("DEC-00001"), row("DEC-00002")], TWO));
-  const sent = [moveOp("DEC-00001", "B", "u"), { op: "links", code: "DEC-00002", review: "docs/x.md" }];
-  const unrelated = D.parse(base);
-  unrelated.rows[1].title = "other";
-  unrelated.rows[1].review = "docs/other.md";
-  const res = rb(D.serialize(unrelated), sent, { changed: true, sent: 2, base });
-  assert.equal(res.skipped, 0);
-  assert.equal(res.data.rows[0].area, "B");
-  assert.equal(res.data.rows[1].review, "docs/x.md");
-  // no base text: cannot prove it, so not landed
-  assert.equal(rb(D.replay(base, sent).text, sent, { changed: true, sent: 2 }).skipped, 0);
+test("settle P1: own add, then own status on the new row, landed, answer lost: no second row", () => {
+  const ops = [add("DEC-00003", { at: T("10:00") }), status("DEC-00003", "Proposed", { at: T("10:01") })];
+  const commit = D.replay(base2, ops).text;
+  const r = resume(MARK({ g: 2 }), "c1", undefined, { g: ops }, { g: commit });
+  assert.equal(r.verdict, "landed");
+  assert.deepEqual(r.ops.g, []);
+  assert.equal(r.files.g.text, commit);
+  assert.deepEqual(codes(r.files.g.text), ["DEC-00001", "DEC-00002", "DEC-00003"]);
 });
 
-test("rebase: lost response with no other change: nothing to apply, no duplicate row", () => {
-  const base = D.serialize(table([row("DEC-00001")]));
-  const ops = [add("DEC-00002", { title: "mine" }), status("DEC-00001", "Proposed"), moveOp("DEC-00001", "A", "t2")];
-  const fresh = D.replay(base, ops).text;
-  const res = rb(fresh, ops, { changed: true, sent: 3, base });
-  assert.equal(res.text, fresh);
-  assert.deepEqual(res.ops, []);
-  assert.deepEqual(res.renumbered, {});
-  assert.equal(res.data.rows.length, 2);
+test("settle P2: landed, then another person sets the row to Review: their Review stays, no second row", () => {
+  const ops = [add("DEC-00003", { at: T("10:00") }), status("DEC-00001", "Proposed", { at: T("10:00") })];
+  const fresh = D.replay(D.replay(base2, ops).text, [status("DEC-00001", "Review", { at: T("10:05"), by: "other", review: "http://r" })]).text;
+  const r = resume(MARK({ g: 2 }), "c2", "ahead", { g: ops }, { g: fresh });
+  assert.equal(r.verdict, "landed");
+  assert.equal(r.files.g.text, fresh);
+  assert.equal(D.parse(r.files.g.text).rows[0].status, "Review");
+  assert.equal(D.parse(r.files.g.text).rows[0].by, "other");
+  assert.deepEqual(codes(r.files.g.text), ["DEC-00001", "DEC-00002", "DEC-00003"]);
 });
 
-test("rebase: the last status of a row is the proof, an add is the proof for its row", () => {
-  const at = "2026-12-01 14:03";
-  const base = D.serialize(table([row("DEC-00001")]));
-  const sent = [add("DEC-00002", { at }), status("DEC-00002", "Proposed", { at }), status("DEC-00001", "Proposed", { at }), status("DEC-00001", "Need Decision", { at })];
-  const fresh = D.parse(D.replay(base, sent).text);
-  fresh.rows[1].status = "Decided";
-  assert.equal(rb(D.serialize(fresh), sent, { changed: true, sent: 4, base }).skipped, 4);
-  fresh.rows[0].status = "Proposed";
-  assert.equal(rb(D.serialize(fresh), sent, { changed: true, sent: 4, base }).skipped, 0);
+test("settle P3: one commit, two games: one verdict for both", () => {
+  const base3 = D.serialize(table([row("DEC-00010")], [{ name: "A", topics: ["t1"] }]));
+  const o1 = [add("DEC-00011", { at: T("10:00") }), status("DEC-00011", "Proposed", { at: T("10:01") })];
+  const o2 = [add("DEC-00012", { at: T("10:00") })];
+  const fresh = { g1: D.replay(base2, o1, { taken: (c) => c === "DEC-00012" }).text, g2: D.replay(base3, o2).text };
+  const mark = MARK({ g1: 2, g2: 1 });
+  const r = resume(mark, "c1", undefined, { g1: o1, g2: o2 }, fresh);
+  assert.equal(r.verdict, "landed");
+  assert.deepEqual([r.ops.g1, r.ops.g2], [[], []]);
+  assert.deepEqual([r.files.g1.text, r.files.g2.text], [fresh.g1, fresh.g2]);
+  assert.deepEqual(r.files.g1.renumbered, {});
+  assert.deepEqual(r.files.g2.renumbered, {});
+  // not landed: both files keep all their ops, on the files without the commit
+  const n = resume(mark, "c9", "diverged", { g1: o1, g2: o2 }, { g1: base2, g2: base3 });
+  assert.equal(n.verdict, "not landed");
+  assert.deepEqual([n.ops.g1.length, n.ops.g2.length], [2, 1]);
+  assert.deepEqual([codes(n.files.g1.text), codes(n.files.g2.text)], [["DEC-00001", "DEC-00002", "DEC-00011"], ["DEC-00010", "DEC-00012"]]);
+});
+
+test("settle P4: not landed, ops that match an earlier saved state: no op is lost", () => {
+  // An earlier save set X to Proposed at 10:00. The new draft: X to Review (with a link), then X back to Proposed, same minute.
+  const b2 = D.replay(base2, [status("DEC-00001", "Proposed", { at: T("10:00") })]).text;
+  const ops = [status("DEC-00001", "Review", { at: T("10:00"), review: "http://link" }), status("DEC-00001", "Proposed", { at: T("10:00") })];
+  const fresh = D.replay(b2, [status("DEC-00002", "Proposed", { at: T("10:02"), by: "other" })]).text;
+  const r = resume(MARK({ g: 2 }), "c2", "diverged", { g: ops }, { g: fresh });
+  assert.equal(r.verdict, "not landed");
+  assert.equal(r.files.g.ops.length, 2);
+  const x = D.parse(r.files.g.text).rows[0];
+  assert.deepEqual([x.status, x.review], ["Proposed", "http://link"]);
+  assert.equal(D.parse(r.files.g.text).rows[1].status, "Proposed");
+});
+
+test("settle: landed with later unsent ops: only the later ops go on the fresh file", () => {
+  const sent = [add("DEC-00003", { title: "mine" }), status("DEC-00001", "Proposed")];
+  const later = [moveOp("DEC-00003", "A", "t2"), status("DEC-00002", "Proposed")];
+  const commit = D.replay(base2, sent).text;
+  const r = resume(MARK({ g: 2 }), "c1", undefined, { g: sent.concat(later) }, { g: commit });
+  assert.deepEqual(r.ops.g.map(D.opLabel), later.map(D.opLabel));
+  assert.deepEqual(r.files.g.dropped, []);
+  assert.deepEqual(r.files.g.renumbered, {});
+  assert.deepEqual(codes(r.files.g.text), ["DEC-00001", "DEC-00002", "DEC-00003"]);
+  assert.deepEqual(D.parse(r.files.g.text).rows.map((x) => x.status), ["Proposed", "Proposed", "Undecided"]);
+  assert.equal(D.parse(r.files.g.text).rows[2].topic, "t2");
+});
+
+test("settle: not landed: every op stays and is applied, the taken code is renumbered", () => {
+  const ops = [add("DEC-00003", { title: "mine" }), status("DEC-00001", "Proposed")];
+  const fresh = D.replay(base2, [add("DEC-00003", { title: "theirs", by: "other" })]).text;
+  const r = resume(MARK({ g: 2 }), "c2", "diverged", { g: ops }, { g: fresh });
+  assert.equal(r.ops.g, ops);
+  assert.deepEqual(r.files.g.renumbered, { "DEC-00003": "DEC-00004" });
+  assert.deepEqual(D.parse(r.files.g.text).rows.map((x) => x.title), ["X", "Y", "theirs", "mine"]);
+});
+
+test("settle: the branch still at the parent (or a stale read): resend the same commit, then landed", () => {
+  const ops = [add("DEC-00003"), status("DEC-00001", "Proposed")];
+  const later = [status("DEC-00002", "Proposed")];
+  const mark = MARK({ g: 2 });
+  const first = D.settle(mark, "c0", undefined, { g: ops.concat(later) });
+  assert.equal(first.verdict, "resend");
+  assert.equal(first.ops.g.length, 3);
+  // the app moves the branch to mark.sha; GitHub says yes: the head is mark.sha
+  const r = resume(mark, "c1", undefined, { g: ops.concat(later) }, { g: D.replay(base2, ops).text });
+  assert.equal(r.verdict, "landed");
+  assert.deepEqual(r.ops.g, later);
+  assert.deepEqual(codes(r.files.g.text), ["DEC-00001", "DEC-00002", "DEC-00003"]);
+});
+
+test("settle: a failed compare or head read: undecided, nothing changes", () => {
+  const ops = [add("DEC-00003"), status("DEC-00001", "Proposed")];
+  const drafts = { g: ops };
+  [D.settle(MARK({ g: 2 }), "c5", new Error("500"), drafts), D.settle(MARK({ g: 2 }), new Error("offline"), undefined, drafts)].forEach((s) => {
+    assert.equal(s.verdict, "undecided");
+    assert.equal(s.ops.g, ops);
+    assert.equal(ops.length, 2);
+  });
+});
+
+test("settle: a file of the mark with no draft any more, and a draft that is not in the mark", () => {
+  const other = [status("DEC-00002", "Proposed")];
+  const s = D.settle(MARK({ g: 2, gone: 1 }), "c1", undefined, { h: other });
+  assert.equal(s.verdict, "landed");
+  assert.deepEqual(Object.keys(s.ops), ["h"]);
+  assert.equal(s.ops.h.length, 1);
+});
+
+test("settle: ops added after the mark stay in each verdict", () => {
+  const sent = [add("DEC-00003"), add("DEC-00004")];
+  const later = [status("DEC-00003", "Proposed"), moveOp("DEC-00004", "A", "t2")];
+  const drafts = { g: sent.concat(later) };
+  const m = MARK({ g: 2 });
+  assert.deepEqual(D.settle(m, "c1", undefined, drafts).ops.g, later);
+  assert.deepEqual(D.settle(m, "c3", "ahead", drafts).ops.g, later);
+  assert.equal(D.settle(m, "c3", "diverged", drafts).ops.g.length, 4);
+  assert.equal(D.settle(m, "c0", undefined, drafts).ops.g.length, 4);
+  assert.equal(D.settle(m, "c3", new Error("x"), drafts).ops.g.length, 4);
 });
 
 test("rebase: a code only looks like a code in a description, reason and review: it stays", () => {

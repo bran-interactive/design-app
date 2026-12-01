@@ -7,6 +7,7 @@
   const REPO = "design.repo";
   const CONFIG = ".design.json";
   let DRAFTS = "";
+  let MARK = "";
   const EXCALIDRAW = new URL("vendor/excalidraw/", location.href).href;
   const LIBS = ["vendor/react.production.min.js", "vendor/react-dom.production.min.js", EXCALIDRAW + "excalidraw.production.min.js"];
   const LIVE_CSP = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'";
@@ -15,7 +16,7 @@
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
   const NEW_BOARD = JSON.stringify({ type: "excalidraw", version: 2, source: "design", elements: [], appState: { viewBackgroundColor: "#ffffff", gridSize: null }, files: {} }, null, 2) + "\n";
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, decFail: [], focus: null, redraw: null, wantAdd: null };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), drafts: {}, mark: null, path: null, cleanup: null, pending: [], busy: false, user: null, userReady: null, dec: { games: [], index: new Map() }, decFail: [], focus: null, redraw: null, wantAdd: null };
   const citeCache = new Map();
   let FOLDS = null;
   const swReady = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready) : Promise.reject(new Error("This browser has no service worker."));
@@ -78,6 +79,20 @@
       return false;
     }
   }
+  // The mark of a save that carries decisions ops: { sha, parent, tree, files: { path: ops sent }, paths: the other files }.
+  // It stays until GitHub tells whether the commit sha is on the branch.
+  function loadMark() {
+    try { S.mark = JSON.parse(localStorage.getItem(MARK) || "null"); } catch (e) { S.mark = null; }
+  }
+  function storeMark() {
+    try {
+      if (S.mark) localStorage.setItem(MARK, JSON.stringify(S.mark));
+      else localStorage.removeItem(MARK);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
 
   async function bytesOf(sha) {
     if (S.bytes.has(sha)) return S.bytes.get(sha);
@@ -119,7 +134,6 @@
     delete d.deleted;
     delete d.ops;
     delete d.seed;
-    delete d.sent;
     S.drafts[p] = d;
     storeDrafts();
     refreshSave();
@@ -162,10 +176,12 @@
         else delete S.drafts[p];
         continue;
       }
-      if (!f) { list.push({ path: p, kind: "new", base: d.base, before: null, text: d.text, ops: d.ops }); continue; }
+      // A copy of the ops: a save counts the ops of this text, not ops added later.
+      if (!f) { list.push({ path: p, kind: "new", base: d.base, before: null, text: d.text, ops: d.ops && d.ops.slice() }); continue; }
       const before = await baseText(p);
-      if (before === d.text) { delete S.drafts[p]; continue; }
-      list.push({ path: p, kind: "edited", base: d.base, before, text: d.text, ops: d.ops });
+      // While a mark is open, its drafts stay: the verdict drops their first ops.
+      if (before === d.text) { if (!(S.mark && S.mark.files[p])) delete S.drafts[p]; continue; }
+      list.push({ path: p, kind: "edited", base: d.base, before, text: d.text, ops: d.ops && d.ops.slice() });
     }
     for (const v of await valueChanges()) {
       if (v.kind === "error") { list.push(v); continue; }
@@ -251,14 +267,21 @@
   function closeDialog() { $("#dialog").hidden = true; $("#dialogBody").innerHTML = ""; }
 
   // A decisions draft cannot be saved while a decisions file could not be read: the taken codes would be incomplete.
+  // The same while the last save is not settled: its ops must not go a second time.
   function unreadDecisions() {
+    if (S.mark && Object.keys(S.drafts).some(isDecisions)) return "Could not check the last save; try again.";
     if (!S.decFail.length || !Object.keys(S.drafts).some((p) => isDecisions(p) && !S.drafts[p].deleted)) return null;
     return "Could not read " + S.decFail.join(", ") + "; try again.";
   }
 
   async function openSave() {
     if (S.busy) return;
-    if (S.decFail.length) {
+    if (S.mark) {
+      // The answer of the last save was lost: settle it before the drafts are shown.
+      let notes = [];
+      try { notes = await loadTree(await S.gh.head()); } catch (err) { /* the mark stays: the check below refuses */ }
+      if (notes.some((x) => x.dropped.length || Object.keys(x.renumbered).length)) { tellRebase(notes, false); refreshSave(); return; }
+    } else if (S.decFail.length) {
       // The last read failed: try again now.
       const notes = await rebaseDecisions();
       await refreshDecisions();
@@ -342,7 +365,7 @@
       for (let attempt = 0; attempt < 3; attempt++) {
         const head = await S.gh.head();
         let notes;
-        if (head.commit !== S.head.commit) notes = await loadTree(head);
+        if (head.commit !== S.head.commit || S.mark) notes = await loadTree(head);
         else { notes = await rebaseDecisions(); await refreshDecisions(); }
         const unread = unreadDecisions();
         if (unread) { toast("Not saved: " + unread.charAt(0).toLowerCase() + unread.slice(1)); return; }
@@ -356,18 +379,25 @@
         const entries = list.map((x) => x.kind === "deleted"
           ? { path: x.path, mode: "100644", type: "blob", sha: null }
           : { path: x.path, mode: (S.files.get(x.path) || {}).mode || "100644", type: "blob", content: x.text });
-        // Record how many ops this save sends: if the answer is lost, the next rebase can tell whether the save went in.
-        const marked = [];
-        list.forEach((x) => { const d = S.drafts[x.path]; if (x.ops && x.ops.length && d && d.ops && !d.deleted) { d.sent = d.ops.length; marked.push(d); } });
-        // Without the stored mark a lost answer plus a reload would add the same rows again: do not send.
-        if (!storeDrafts() && marked.length) {
-          marked.forEach((d) => { delete d.sent; });
-          last = "Not saved: this browser could not store the save mark. Free some site storage and press Save again.";
-          toast(last);
-          return;
-        }
+        const files = {}, paths = [];
+        list.forEach((x) => { if (x.ops && x.ops.length) files[x.path] = x.ops.length; else paths.push(x.path); });
         try {
-          const saved = await S.gh.commitChanges(S.head, entries, message || defaultMessage(list));
+          // The commit object first: the branch does not show it yet.
+          const saved = await S.gh.makeCommit(S.head, entries, message || defaultMessage(list));
+          if (Object.keys(files).length) {
+            // The mark of this commit: if the answer of the branch move is lost, GitHub can tell later whether it went in.
+            // Without the stored mark a lost answer plus a reload would add the same rows again: do not send.
+            S.mark = { sha: saved.commit, parent: S.head.commit, tree: saved.tree, files, paths };
+            if (!storeMark()) {
+              S.mark = null;
+              last = "Not saved: this browser could not store the save mark. Free some site storage and press Save again.";
+              toast(last);
+              return;
+            }
+          }
+          // A 422 (another save moved the branch) leaves the mark: the next attempt settles it, then sends again.
+          await S.gh.moveRef(saved.commit);
+          if (S.mark && S.mark.sha === saved.commit) closeMark(S.mark, saved.commit, undefined, {});
           list.forEach((x) => {
             if (x.kind === "values") { if (readValues(x.live) === x.raw) localStorage.removeItem(x.live.key); delete S.drafts[x.path]; }
             else if (S.drafts[x.path] && (S.drafts[x.path].deleted ? x.kind === "deleted" : S.drafts[x.path].text === x.text)) delete S.drafts[x.path];
@@ -394,9 +424,68 @@
     }
   }
 
+  // A save whose answer was lost left its mark: ask GitHub whether its commit is on the branch, before any rebase.
+  // Returns the head that came with the verdict, or null: no mark, or no verdict (a read failed; the mark stays).
+  async function settleMark() {
+    for (let attempt = 0; attempt < 3 && S.mark; attempt++) {
+      const mark = S.mark;
+      let head, compare;
+      try { head = await S.gh.head(); } catch (err) { return null; }
+      if (head.commit !== mark.sha && head.commit !== mark.parent) {
+        try { compare = await S.gh.compare(mark.sha, head.commit); } catch (err) { return null; }
+      }
+      const verdict = Decisions.settle(mark, head.commit, compare, {}).verdict;
+      if (verdict === "undecided") return null;
+      if (verdict === "resend") {
+        // The branch is still at the parent: move it to the same commit. Only this path sends again, never a new commit.
+        try { await S.gh.moveRef(mark.sha); } catch (err) { if (err.status === 422 || err.status === 409) continue; return null; }
+        head = { commit: mark.sha, tree: mark.tree };
+      }
+      // Landed: the drafts of the other files go when their text is the text of the commit.
+      const sent = {};
+      if (verdict !== "not landed") {
+        try {
+          const tree = await S.gh.tree(mark.tree);
+          for (const p of mark.paths) {
+            const f = tree.get(p);
+            sent[p] = f ? dec.decode(await bytesOf(f.sha)) : null;
+          }
+        } catch (err) { /* those drafts stay; the check of a draft against its saved file still runs */ }
+      }
+      closeMark(mark, head.commit, compare, sent);
+      return head;
+    }
+    return null;
+  }
+
+  // Applies the verdict on the mark once, with no wait between the check and the writes. When another tab closed the mark
+  // first, its drafts are the drafts. sent: { path: text of the commit, or null when the commit has no such file }.
+  function closeMark(mark, head, compare, sent) {
+    let stored;
+    try { stored = JSON.parse(localStorage.getItem(MARK) || "null"); } catch (e) { return; }
+    if (!stored || stored.sha !== mark.sha) { S.mark = stored; loadDrafts(); return; }
+    const ops = {};
+    Object.keys(S.drafts).forEach((p) => { const d = S.drafts[p]; if (d.ops && !d.deleted) ops[p] = d.ops; });
+    const res = Decisions.settle(mark, head, compare, ops);
+    if (res.verdict !== "landed" && res.verdict !== "not landed") return;
+    const before = JSON.stringify(S.drafts);
+    if (res.verdict === "landed") {
+      Object.keys(mark.files).forEach((p) => { if (ops[p]) { S.drafts[p].ops = res.ops[p]; delete S.drafts[p].seed; } });
+      Object.keys(sent).forEach((p) => {
+        const d = S.drafts[p];
+        if (d && !d.ops && (d.deleted ? sent[p] === null : d.text === sent[p])) delete S.drafts[p];
+      });
+    }
+    S.mark = null;
+    // Dropped ops with the mark kept would be dropped twice: both are stored, or neither.
+    if (!storeDrafts() || !storeMark()) { S.drafts = JSON.parse(before); S.mark = mark; storeDrafts(); storeMark(); }
+  }
+
   async function loadTree(head) {
+    head = (await settleMark()) || head;
+    const files = await S.gh.tree(head.tree);
     S.head = head;
-    S.files = await S.gh.tree(head.tree);
+    S.files = files;
     $("#headLink").textContent = C.branch + " @ " + head.commit.slice(0, 7);
     $("#headLink").href = "https://github.com/" + C.repo + "/commit/" + head.commit;
     const notes = await rebaseDecisions();
@@ -436,6 +525,8 @@
   // on the fresh files, with one code sequence for all games; carry new codes into the other unsaved drafts.
   async function rebaseDecisions() {
     const notes = [];
+    // The last save is not settled: a rebase now could send its ops a second time. No draft changes.
+    if (S.mark) return notes;
     const items = [], moved = new Map(), failed = [];
     S.decFail = [];
     const paths = [...new Set([...S.files.keys(), ...Object.keys(S.drafts)])].filter(isDecisions).sort();
@@ -446,8 +537,7 @@
         const changed = !!d && !!f && f.sha !== (d.base || null);
         if (d && d.ops && !d.deleted && !(changed && d.seed !== undefined && d.base)) {
           const text = changed ? await baseText(p) : d.seed !== undefined ? d.seed : f ? await baseText(p) : "";
-          const base = changed && d.sent ? (d.base ? dec.decode(await bytesOf(d.base)) : "") : undefined;
-          items.push({ path: p, text, ops: d.ops, changed, sent: d.sent, base });
+          items.push({ path: p, text, ops: d.ops });
           moved.set(p, changed);
         } else {
           const text = d && !d.deleted ? d.text : f ? await baseText(p) : null;
@@ -461,14 +551,11 @@
     if (failed.length) { S.decFail = failed; return notes; }
     let res;
     try { res = Decisions.rebaseAll(items); } catch (err) { S.decFail = items.map((it) => it.path); return notes; }
-    let marks = false;
     res.files.forEach((r) => {
       const d = S.drafts[r.path];
       if (r.error) return;
       const changed = moved.get(r.path);
       const renumbered = Object.keys(r.renumbered).length > 0;
-      // The mark of a save is used once: now the draft knows if that save went in.
-      if (d.sent !== undefined) { delete d.sent; marks = true; }
       if (!changed && r.text === d.text && !r.dropped.length && !renumbered && r.ops.length === d.ops.length) return;
       if (changed) { d.base = S.files.get(r.path).sha; delete d.seed; }
       d.text = r.text;
@@ -487,7 +574,7 @@
         notes.push({ path: shown ? S.path : p, renumbered: {}, dropped: [] });
       });
     }
-    if (notes.length || marks) storeDrafts();
+    if (notes.length) storeDrafts();
     return notes;
   }
 
@@ -1347,7 +1434,7 @@
     if (!S.gh || S.busy || document.hidden) return;
     try {
       const head = await S.gh.head();
-      if (head.commit === S.head.commit) return;
+      if (head.commit === S.head.commit && !S.mark) return;
       const before = S.path ? (S.files.get(S.path) || {}).sha : null;
       const folder = S.path && kindOf(S.path) === "live" ? folderOf(S.path) : null;
       const old = folder ? [...S.files].filter(([p]) => p.startsWith(folder)).map(([p, f]) => p + f.sha).join() : "";
@@ -1396,6 +1483,7 @@
     C = Object.assign({ hidden: [], liveValues: [], tagStates: [], home: "README.md", title: "" }, found.cfg, { repo: found.repo });
     C.branch = new URLSearchParams(location.search).get("branch") || C.branch || (await probe.call("GET", "/repos/" + C.repo)).default_branch;
     DRAFTS = "design.drafts." + C.repo + "@" + C.branch;
+    MARK = "design.savemark." + C.repo + "@" + C.branch;
     window.DesignApp.tagStates = C.tagStates;
     const gh = new GitHub(token, C.repo, C.branch);
     const head = await gh.head();
@@ -1407,6 +1495,7 @@
     $(".brand").textContent = C.title;
     lookupUser();
     loadDrafts();
+    loadMark();
     const notes = await loadTree(head);
     route();
     tellRebase(notes, false);
@@ -1453,10 +1542,12 @@
     await Promise.all(["design-files", "design-blobs"].map((c) => caches.delete(c)));
     location.reload();
   });
-  // Another tab of this app changed the unsaved drafts: take its list, so this tab does not keep old ops.
+  // Another tab of this app changed the unsaved drafts or the save mark: take both, so this tab does not keep old ops.
+  // The next load or Save settles the mark.
   window.addEventListener("storage", (e) => {
-    if (!DRAFTS || !S.head || e.key !== DRAFTS) return;
+    if (!DRAFTS || !S.head || (e.key !== DRAFTS && e.key !== MARK)) return;
     loadDrafts();
+    loadMark();
     refreshSave().catch(() => {});
     renderFiles();
     refreshDecisions().then(() => { if (S.redraw) S.redraw(); }).catch(() => {});

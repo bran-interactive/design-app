@@ -74,11 +74,21 @@
       }
     }
 
-    async commitChanges(head, entries, message) {
+    // The commit object only: the branch does not show it until moveRef.
+    async makeCommit(head, entries, message) {
       const tree = await this.call("POST", this.r("/git/trees"), { base_tree: head.tree, tree: entries });
       const commit = await this.call("POST", this.r("/git/commits"), { message, tree: tree.sha, parents: [head.commit] });
-      await this.call("PATCH", this.r("/git/refs/heads/" + encodeURIComponent(this.branch)), { sha: commit.sha, force: false });
       return { commit: commit.sha, tree: tree.sha };
+    }
+
+    // Fast forward only: 422 when the branch is not an ancestor of sha.
+    moveRef(sha) {
+      return this.call("PATCH", this.r("/git/refs/heads/" + encodeURIComponent(this.branch)), { sha, force: false });
+    }
+
+    // "ahead" or "identical": base is in the history of head. "behind" or "diverged": it is not.
+    async compare(base, head) {
+      return (await this.call("GET", this.r("/compare/" + base + "..." + head + "?per_page=1"))).status;
     }
 
     commits(path, page) {

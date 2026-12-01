@@ -206,35 +206,24 @@
     return { data, text: serialize(data), ops: kept, dropped };
   }
 
-  function sameRow(a, b) { return JSON.stringify(ordered(a, FIELDS)) === JSON.stringify(ordered(b, FIELDS)); }
-
-  // The row has the values that a signed op (add, status) wrote: same title, status, minute and signer.
-  function holdsSigned(data, op) {
-    const raw = find(data, op.code);
-    if (!raw) return false;
-    const row = view(raw);
-    if (op.op === "add") return row.title === String(op.title || "").trim() && row.at === op.at && row.by === op.by;
-    return row.status === op.to && row.at === op.at && row.by === op.by;
-  }
-
-  // True when the save that sent these ops (a list: the first ops of a draft) went in: the fresh data holds their result.
-  // Signed ops: each row they touched holds its add, or else its last status. Only unsigned ops (links, move): each row they
-  // touched equals the row of base + ops. baseText = the text the ops were applied on; opts = as of replay.
-  function landed(data, baseText, sent, opts) {
-    const signed = sent.filter((op) => op.op === "add" || op.op === "status");
-    if (signed.length) {
-      const proof = new Map();
-      signed.forEach((op) => { if (!(proof.has(op.code) && proof.get(op.code).op === "add")) proof.set(op.code, op); });
-      return [...proof.values()].every((op) => holdsSigned(data, op));
-    }
-    if (typeof baseText !== "string") return false;
-    let expected;
-    try { expected = replay(baseText, sent, opts); } catch (err) { return false; }
-    if (expected.dropped.length) return false;
-    return [...new Set(sent.map((op) => op.code))].every((c) => {
-      const mine = find(data, c), want = find(expected.data, c);
-      return !!mine && !!want && sameRow(mine, want);
-    });
+  // The verdict on a save whose answer was lost. mark = { sha, parent, files: { path: number of ops sent } }: the commit of the
+  // save, its parent and the ops drafts it carried. head = the sha of the branch now, or an Error when the read failed.
+  // compare = the status of GitHub's compare of mark.sha...head ("ahead", "identical", "behind", "diverged"), or an Error,
+  // or undefined when not asked. ops = { path: ops of the draft now }.
+  // landed: the commit is in the history of head; the first ops of each file of the mark are dropped, later ops stay.
+  // resend: the branch is still at the parent: move it to the same commit again. not landed: every op stays.
+  // undecided: a read failed; nothing changes.
+  function settle(mark, head, compare, ops) {
+    let verdict;
+    if (typeof head !== "string") verdict = "undecided";
+    else if (head === mark.sha) verdict = "landed";
+    else if (head === mark.parent) verdict = "resend";
+    else if (compare === "ahead" || compare === "identical") verdict = "landed";
+    else if (compare === "behind" || compare === "diverged") verdict = "not landed";
+    else verdict = "undecided";
+    const out = {};
+    Object.keys(ops).forEach((p) => { out[p] = verdict === "landed" ? ops[p].slice(Math.min(mark.files[p] || 0, ops[p].length)) : ops[p]; });
+    return { verdict, ops: out };
   }
 
   // A code in a text: DEC- and 5 digits, not inside a longer word, number or hyphenated name.
@@ -256,12 +245,9 @@
   }
 
   // Re-applies the ops of all decisions drafts on fresh texts, with one code sequence for all files.
-  // items: [{ path, text, ops, changed, sent, base }]: text = the text the ops go on (the fresh saved file); ops = null for a file with no
-  // ops draft (its text then only gives taken codes). changed: the fresh file is not the file that the ops were made on.
-  // sent: the first ops of the draft went out in a save; base = the text they were applied on (used only when changed and sent).
-  // Nothing is skipped when the file is not changed or no save sent ops. Otherwise: when the fresh file holds the result of the
-  // sent ops, the save went in, and exactly these ops are skipped; when not, all ops are applied.
-  // opts.taken(code) and opts.max: codes outside the items.
+  // items: [{ path, text, ops }]: text = the text the ops go on (the fresh saved file); ops = null for a file with no
+  // ops draft (its text then only gives taken codes). Every op given is applied; the ops of a save that went in are
+  // dropped before (see settle). opts.taken(code) and opts.max: codes outside the items.
   // New rows keep their codes when free and above every saved code; else they get new codes above all.
   function rebaseAll(items, opts) {
     const o = opts || {};
@@ -270,14 +256,7 @@
     const saved = new Set([].concat(...fileCodes));
     let max = o.max || 0;
     saved.forEach((c) => { max = Math.max(max, codeNum(c)); });
-    const elsewhere = (i, c) => items.some((x, j) => j !== i && fileCodes[j].includes(c));
-    const skip = items.map((it, i) => {
-      const n = Math.min(it.sent || 0, it.ops ? it.ops.length : 0);
-      if (!n || !it.changed || !parsed[i].data) return 0;
-      const seen = (c) => elsewhere(i, c) || !!(o.exists && o.exists(c));
-      return landed(parsed[i].data, it.base, it.ops.slice(0, n), { exists: seen, taken: seen }) ? n : 0;
-    });
-    const live = items.map((it, i) => it.ops && parsed[i].data ? it.ops.slice(skip[i]) : null);
+    const live = items.map((it, i) => it.ops && parsed[i].data ? it.ops : null);
     const kept = new Set(), redo = [];
     items.forEach((it, i) => {
       if (!live[i]) return;
@@ -308,17 +287,15 @@
       });
       res.path = it.path;
       res.renumbered = local[i];
-      res.skipped = skip[i];
       files.push(res);
     });
     return { files, renumbered };
   }
 
-  // One file: re-applies ops on a fresh remote text. opts.taken(code), opts.exists(code) and opts.max: the other decisions files;
-  // opts.changed, opts.sent and opts.base: as the item fields of rebaseAll.
+  // One file: re-applies ops on a fresh remote text. opts.taken(code), opts.exists(code) and opts.max: the other decisions files.
   function rebase(text, ops, opts) {
     const o = opts || {};
-    const res = rebaseAll([{ path: "", text, ops, changed: o.changed, sent: o.sent, base: o.base }], o).files[0];
+    const res = rebaseAll([{ path: "", text, ops }], o).files[0];
     if (res.error) fail(res.error);
     return res;
   }
@@ -380,7 +357,7 @@
     return parts.join(", ");
   }
 
-  const api = { STATUSES, ORDER, ATTENTION, parse, serialize, stamp, codeNum, formatCode, codesIn, statusClass, readable, views, unreadable, areaList, allCodes, maxCode, nextCode, apply, replay, rebase, rebaseAll, renumberText, targets, needs, sortRows, attention, sections, derived, opLabel, describe };
+  const api = { STATUSES, ORDER, ATTENTION, parse, serialize, stamp, codeNum, formatCode, codesIn, statusClass, readable, views, unreadable, areaList, allCodes, maxCode, nextCode, apply, replay, rebase, rebaseAll, settle, renumberText, targets, needs, sortRows, attention, sections, derived, opLabel, describe };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Decisions = api;
 })(this);
