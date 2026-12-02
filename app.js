@@ -131,8 +131,10 @@
     });
   }
 
+  // The list shows what a person reads: pages, live pages, boards, decision tables, glossaries. Other files open from
+  // the GitHub link.
   function renderFiles() {
-    const paths = [...S.files.keys()].sort().filter(visible);
+    const paths = [...S.files.keys()].sort().filter((p) => visible(p) && !["text", "image"].includes(kindOf(p)));
     const liveFolders = liveFoldersOf(paths);
     const inLive = (p) => liveFolders.find((f) => p.startsWith(f));
     const games = paths.filter(isDecisions).map(gameOf);
@@ -140,9 +142,10 @@
     const glosses = games.map((g) => paths.filter((p) => p.startsWith(g + "/") && name(p) === "GLOSSARY.md").sort((a, b) => a.length - b.length || (a < b ? -1 : 1))[0]);
     const link = (p, label, cls) => "<a href=\"#/" + esc(p) + "\" data-path=\"" + esc(p) + "\" class=\"" + (cls || "") + " k-" + kindOf(p) + "\" title=\"" + esc(p) + "\">" + esc(label) + "</a>";
     const label = (s) => "<span class=\"label\" title=\"" + esc(s) + "\">" + esc(s) + "</span>";
-    // A live folder: its label opens the live view; inside, its other files.
+    // A live folder: its label opens the live view; inside, its other pages.
     const live = (f, name) => {
       const inner = paths.filter((p) => p.startsWith(f) && p !== f + "index.html" && !glosses.includes(p));
+      if (!inner.length) return link(f + "index.html", name);
       return fold("w:" + f, link(f + "index.html", name, "livedoc") + total(inner.length + 1), inner.map((p) => link(p, p.slice(f.length))).join(""), false);
     };
     const tree = (list, prefix) => {
@@ -397,7 +400,8 @@
         td.innerHTML = l.length ? l.map(citeLink).join("<br>") : "<span class=\"hint\">none</span>";
       });
     };
-    // In code: the score of an agent (0 to 10) and its note, or the state of the earlier rows and their issues.
+    // In code: the score of an agent (0 to 10) and its note, or the state of the earlier rows and their issues. A Removed
+    // row shows none: its score is stale.
     const inCode = (r) => {
       if ("codeScore" in r) return esc(r.codeScore === null ? "not checked" : r.codeScore + " / 10") + (r.codeNote ? "<div class=\"hint\">" + decText(r.codeNote) + "</div>" : "");
       const issues = r.issues.map((n) => repo
@@ -422,7 +426,7 @@
         "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (r.status === "Removed" ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
         "<td class=\"c-when\">" + esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span></td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "</td>" +
-        "<td class=\"c-state\" data-label=\"In code\">" + inCode(r) + "</td>" +
+        (r.status === "Removed" ? "<td class=\"c-state\"></td>" : "<td class=\"c-state\" data-label=\"In code\">" + inCode(r) + "</td>") +
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(r.code) + "\"><span class=\"hint\">...</span></td></tr>";
     };
     const thead = "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
@@ -571,6 +575,14 @@
     toast("Saved: " + op.code + " " + op.to + (res.changed.length > 1 ? "; Removed: " + res.changed.slice(1).join(", ") : "") + (res.head ? " (" + res.head.commit.slice(0, 7) + ")." : "."));
   }
 
+  // The replaces list of one row, saved at once on the newest file. Its status, at and by stay.
+  async function setReplaces(p, op) {
+    const res = await Save.saveReplaces(S.gh, p, op);
+    if (res.head) await loadTree(res.head);
+    if (S.redraw && S.path === p) S.redraw(op.code);
+    toast(res.head ? "Saved: " + op.code + " replaces " + (res.replaces.join(", ") || "nothing") + " (" + res.head.commit.slice(0, 7) + ")." : "No change.");
+  }
+
   // done: what follows a run that went well. An error shows in [data-err] of box.
   function onSubmit(box, run, done) {
     const form = $("form", box);
@@ -685,7 +697,9 @@
     const main = $("#main");
     const menu = document.createElement("div");
     menu.className = "popmenu";
+    const linkable = row.status !== "Decided";
     menu.innerHTML = "<div class=\"chips\">" + to.map((s) => "<button type=\"button\" class=\"chip " + Decisions.statusClass(s) + "\" data-to=\"" + esc(s) + "\">" + esc(s) + "</button>").join("") + "</div>" +
+      (linkable ? "<button type=\"button\" class=\"link\" data-replaces>Replaces...</button>" : "") +
       "<form class=\"decform\" hidden></form><p class=\"error\" data-err></p>";
     main.appendChild(menu);
     const form = $("form", menu), err = $("[data-err]", menu);
@@ -740,7 +754,23 @@
       const el = $("input, textarea", form);
       if (el) el.focus();
     }));
+    // The rows this row replaces: rows of this table, not itself, not Removed. Decided then removes them.
+    if (linkable) $("[data-replaces]", menu).addEventListener("click", () => {
+      menu.querySelectorAll("[data-to]").forEach((x) => x.classList.remove("on"));
+      err.textContent = "";
+      form.innerHTML = "<div class=\"field\">Replaces" + pickHtml("replaces") + "</div><p class=\"hint\">When this row turns Decided, each row it replaces turns Removed.</p>" +
+        "<div class=\"row\"><button type=\"submit\" class=\"save dirty\">Set replaces</button></div>";
+      form.setAttribute("data-to", "");
+      form.hidden = false;
+      wirePick($("[data-pick=replaces]", form), () => fileRows(p).filter((r) => r.code !== row.code && r.status !== "Removed"), row.replaces);
+      place();
+      $("input", form).focus();
+    });
     onSubmit(menu, (f) => {
+      if (!f.getAttribute("data-to")) {
+        err.textContent = "Saving...";
+        return setReplaces(p, { code: row.code, replaces: $("[data-pick=replaces]", f).codes.slice() });
+      }
       const s = f.getAttribute("data-to"), need = Decisions.needs(s);
       const op = { code: row.code, to: s };
       if (need) op[need] = need === "blockedBy" ? $("[data-pick=blockedBy]", f).codes.slice() : field(f, "field");

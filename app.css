@@ -129,6 +129,7 @@ a.dec-chip, span.dec-chip { padding: 0 6px; border-radius: 4px; font-size: .9em;
 .field { display: block; margin-bottom: 10px; font-size: 14px; color: var(--muted); }
 .popmenu { position: absolute; z-index: 30; padding: 10px; overflow: auto; -webkit-overflow-scrolling: touch; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px rgba(0, 0, 0, .45); }
 .popmenu .decform { margin-top: 10px; }
+.popmenu [data-replaces] { margin-top: 8px; padding: 4px 0; }
 .popmenu .decform .row { margin-top: 0; }
 .popmenu .error:empty { display: none; }
 .popmenu .error { margin: 8px 0 0; font-size: 14px; }
