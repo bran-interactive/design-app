@@ -197,3 +197,39 @@ test("search: an empty query gives the first rows; the limit cuts the list", () 
   assert.deepEqual(found(searchRows, "red", 2), ["DEC-00014", "DEC-00141"]);
   assert.deepEqual(found(searchRows, "1", 0), []);
 });
+
+test("replaces: the list of one row, only its line, no status, at or by; then Decided removes them", () => {
+  const before = file([row("DEC-00001"), row("DEC-00002"), row("DEC-00003", { status: "Proposed" })]);
+  const res = D.setReplaces(before, { code: "DEC-00003", replaces: [" DEC-00001 ", "DEC-00002", "DEC-00001"] });
+  assert.deepEqual(res.changed, ["DEC-00003"]);
+  assert.deepEqual(res.replaces, ["DEC-00001", "DEC-00002"]);
+  assert.deepEqual(changed(before, res.text), [8]);
+  assert.deepEqual(rowsOf(res.text)[2], row("DEC-00003", { status: "Proposed", replaces: ["DEC-00001", "DEC-00002"] }));
+  const decided = D.setStatus(res.text, op("DEC-00003", "Decided"));
+  assert.deepEqual(decided.changed, ["DEC-00003", "DEC-00001", "DEC-00002"]);
+  const cleared = D.setReplaces(res.text, { code: "DEC-00003", replaces: [] });
+  assert.equal(cleared.text, before);
+  assert.deepEqual(D.setReplaces(before, { code: "DEC-00001", replaces: [] }), { text: before, changed: [], replaces: [] });
+});
+
+test("replaces: a bad code, the row itself, a row of no table here, a Removed row, a final row", () => {
+  const before = file([row("DEC-00001"), row("DEC-00002", { status: "Removed", reason: "r" }), row("DEC-00003", { status: "Decided" })]);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00001", replaces: ["DEC-1"] }), /not a code/);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00001", replaces: ["DEC-00001"] }), /cannot replace itself/);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00001", replaces: ["DEC-00009"] }), /not a row of this table/);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00001", replaces: ["DEC-00002"] }), /Removed already/);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00003", replaces: ["DEC-00001"] }), /is Decided/);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00002", replaces: ["DEC-00001"] }), /is Removed/);
+  assert.throws(() => D.setReplaces(before, { code: "DEC-00009", replaces: [] }), /not a row/);
+});
+
+test("replaces: both row shapes; a row with no replaces key gets it at the end; unknown fields stay", () => {
+  const plain = { code: "DEC-00002", title: "T", status: "Undecided", custom: { a: [1, 2] }, zz: "x" };
+  const before = file([scored("DEC-00001", { codeScore: 7, codeNote: "ok" }), plain, row("DEC-00003")]);
+  const a = D.setReplaces(before, { code: "DEC-00001", replaces: ["DEC-00003"] });
+  assert.deepEqual(changed(before, a.text), [6]);
+  assert.deepEqual(rowsOf(a.text)[0], scored("DEC-00001", { codeScore: 7, codeNote: "ok", replaces: ["DEC-00003"] }));
+  const b = D.setReplaces(before, { code: "DEC-00002", replaces: ["DEC-00001"] });
+  assert.deepEqual(changed(before, b.text), [7]);
+  assert.equal(b.text.split("\n")[7], "    " + JSON.stringify(plain).slice(0, -1) + ",\"replaces\":[\"DEC-00001\"]},");
+});

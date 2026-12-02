@@ -29,15 +29,28 @@
     });
   }
 
+  // op: { code, replaces: [codes] }; see Decisions.setReplaces.
+  function saveReplaces(gh, path, op) {
+    return write(gh, path, (text) => {
+      const res = D.setReplaces(text, op);
+      return { text: res.text, changed: res.changed, replaces: res.replaces, message: "Save: " + op.code + " replaces " + (res.replaces.length ? res.replaces.join(", ") : "nothing") + "\n" };
+    });
+  }
+
   // The board as mine, with each change of theirs since base: both element lists by id, the higher version of each
-  // (the same version: mine). An element of theirs with no id stays unless base has it as it is. Deleted ones go.
+  // (the same version: mine). An element that base has and theirs no longer has goes, unless mine changed it since
+  // base. An element of theirs with no id stays unless base has it as it is. Deleted ones go.
   function mergeBoard(base, theirs, mine) {
     const parse = (text) => { const d = JSON.parse(text); return Object.assign(d, { elements: Array.isArray(d.elements) ? d.elements : [] }); };
     const t = parse(theirs), m = parse(mine);
     let elements = m.elements;
     if (theirs !== base) {
-      const before = new Set(parse(base).elements.map((e) => JSON.stringify(e)));
+      const b = parse(base).elements;
+      const before = new Set(b.map((e) => JSON.stringify(e)));
       const v = (e) => (typeof e.version === "number" ? e.version : 0);
+      const was = new Map(b.filter((e) => e.id !== undefined).map((e) => [e.id, e]));
+      const still = new Set(t.elements.map((e) => e.id));
+      const gone = (e) => e.id !== undefined && was.has(e.id) && !still.has(e.id) && v(e) <= v(was.get(e.id));
       const byId = new Map(m.elements.map((e) => [e.id, e]));
       const extra = [];
       t.elements.forEach((e) => {
@@ -46,7 +59,7 @@
         if (!own) extra.push(e);
         else if (v(e) > v(own)) byId.set(e.id, e);
       });
-      elements = m.elements.map((e) => byId.get(e.id)).concat(extra);
+      elements = m.elements.filter((e) => !gone(e)).map((e) => byId.get(e.id)).concat(extra);
     }
     const files = Object.assign({}, t.files, m.files);
     return JSON.stringify(Object.assign({}, t, m, { elements: elements.filter((e) => !e.isDeleted), files }), null, 2) + "\n";
@@ -56,7 +69,7 @@
     return write(gh, path, (text) => ({ text: mergeBoard(base, text, mine), message: "Save: board " + path + "\n" }));
   }
 
-  const api = { saveStatus, saveBoard, mergeBoard };
+  const api = { saveStatus, saveReplaces, saveBoard, mergeBoard };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Save = api;
 })(this);

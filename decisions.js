@@ -150,9 +150,7 @@
   // lines of the changed rows differ. Throws, and changes nothing, when a rule forbids it.
   function setStatus(text, op, exists) {
     const data = parse(text);
-    const raw = find(data, op.code);
-    if (!raw) fail(data.rows.some((r) => isObj(r) && r.code === op.code) ? op.code + " is an unreadable row. It does not change in the app." : op.code + " is not a row of this table.");
-    const row = view(raw);
+    const row = rowOf(data, op.code);
     if (!STATUSES.includes(op.to)) fail(op.to + " is not a status.");
     if (row.status === "Removed") fail(op.code + " is Removed. A Removed row does not change.");
     if (row.status === op.to) fail(op.code + " is " + op.to + " already.");
@@ -180,6 +178,35 @@
         if (t && t.status !== "Removed") changes.push({ code: c, set: { status: "Removed", reason: "replaced by " + row.code, at: op.at, by: op.by } });
       });
     }
+    return change(text, changes);
+  }
+
+  // The replaces list of one row that is not Decided or Removed, on the text of the file. op: { code, replaces }.
+  // Each code is a row of this table that is not the row itself and not Removed: the cascade of Decided acts on it.
+  // Only replaces changes; at and by are of the last status change. Returns { text, changed: [codes], replaces }.
+  function setReplaces(text, op) {
+    const data = parse(text);
+    const row = rowOf(data, op.code);
+    if (row.status === "Decided" || row.status === "Removed") fail(op.code + " is " + row.status + ". Its replaces list does not change.");
+    const codes = [...new Set((Array.isArray(op.replaces) ? op.replaces : []).map((c) => String(c).trim()).filter(Boolean))];
+    codes.forEach((c) => {
+      if (!ONE.test(c)) fail("Replaces: " + c + " is not a code like DEC-00012.");
+      if (c === row.code) fail(row.code + " cannot replace itself.");
+      const t = find(data, c);
+      if (!t) fail(c + " is not a row of this table.");
+      if (t.status === "Removed") fail(c + " is Removed already.");
+    });
+    if (codes.join() === row.replaces.join()) return { text, changed: [], replaces: codes };
+    return Object.assign(change(text, [{ code: row.code, set: { replaces: codes } }]), { replaces: codes });
+  }
+
+  function rowOf(data, code) {
+    const raw = find(data, code);
+    if (!raw) fail(data.rows.some((r) => isObj(r) && r.code === code) ? code + " is an unreadable row. It does not change in the app." : code + " is not a row of this table.");
+    return view(raw);
+  }
+
+  function change(text, changes) {
     const lines = text.split("\n");
     changes.forEach((c) => { const i = rowLine(lines, c.code); lines[i] = setFields(lines[i], c.set); });
     return { text: lines.join("\n"), changed: changes.map((c) => c.code) };
@@ -245,7 +272,7 @@
     };
   }
 
-  const api = { STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, unreadable, setStatus, targets, needs, sortRows, attention, sections, search, derived };
+  const api = { STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, unreadable, setStatus, setReplaces, targets, needs, sortRows, attention, sections, search, derived };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Decisions = api;
 })(this);

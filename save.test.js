@@ -99,6 +99,13 @@ test("board merge: both lists by id, the higher version of each; deleted element
   assert.deepEqual(out.elements, [el("a", 3, { x: 30 }), el("b", 4, { x: 40 }), el("d", 1), el("m", 1), el("t", 1)]);
 });
 
+test("board merge: a remote delete goes, unless mine changed that element since base", () => {
+  const base = board([el("a", 1), el("b", 1), el("c", 1)]);
+  const theirs = board([el("c", 1)]);
+  const mine = board([el("a", 1), el("b", 2, { x: 7 }), el("c", 1)]);
+  assert.deepEqual(JSON.parse(Save.mergeBoard(base, theirs, mine)).elements, [el("b", 2, { x: 7 }), el("c", 1)]);
+});
+
 test("board merge: no change on the remote since base: the board as mine; the same version: mine", () => {
   const base = board([el("a", 1)]);
   const mine = board([el("a", 1, { x: 5 }), el("b", 2, { isDeleted: true })], { appState: { viewBackgroundColor: "#000000" } });
@@ -129,4 +136,17 @@ test("a board save with a conflict answer merges with the newer board and writes
   assert.equal(repo.writes[0].message, "Save: board " + path + "\n");
   assert.deepEqual(JSON.parse(repo.files[path]).elements, [el("a", 2, { x: 20 }), el("b", 5, { x: 50 }), el("t", 1)]);
   assert.equal(res.text, repo.files[path]);
+});
+
+test("replaces saves through the same read, apply and write, with a conflict answer in between", async () => {
+  const path = "g/decisions.json";
+  const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002"), rowLine("DEC-00003")]) }, (n, state) => {
+    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Proposed", by: "other" })));
+  });
+  const res = await Save.saveReplaces(gh(), path, { code: "DEC-00003", replaces: ["DEC-00001", "DEC-00002"] });
+  assert.equal(repo.reads, 2);
+  assert.deepEqual(res.head, { commit: "c1", tree: "t1" });
+  assert.equal(repo.writes[0].message, "Save: DEC-00003 replaces DEC-00001, DEC-00002\n");
+  const rows = JSON.parse(repo.files[path]).rows;
+  assert.deepEqual([rows[0].by, rows[2].replaces, rows[2].by, rows[2].at], ["other", ["DEC-00001", "DEC-00002"], "y", "x"]);
 });
