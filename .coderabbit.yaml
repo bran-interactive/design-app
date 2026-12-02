@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+tone_instructions: "Short findings in plain English: the defect, the place, the fix. No praise. No summary of what is correct. No finding about style that a linter or the gate already checks."
+early_access: true
+reviews:
+  profile: chill
+  high_level_summary_in_walkthrough: true
+  suggested_labels: false
+  auto_apply_labels: false
+  suggested_reviewers: false
+  auto_assign_reviewers: false
+  in_progress_fortune: false
+  poem: false
+  auto_review:
+    auto_pause_after_reviewed_commits: 0
+knowledge_base:
+  automatic_linking_mode: disabled
+  linked_repositories: []
