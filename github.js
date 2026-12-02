@@ -1,8 +1,13 @@
-(function () {
+(function (root) {
   const API = "https://api.github.com";
 
   function bytesFromBase64(text) {
     return Uint8Array.from(atob(text.replace(/\s/g, "")), (c) => c.charCodeAt(0));
+  }
+  function base64(text) {
+    let s = "";
+    new TextEncoder().encode(text).forEach((b) => { s += String.fromCharCode(b); });
+    return btoa(s);
   }
 
   function encodePath(path) {
@@ -42,10 +47,6 @@
       return this.call("GET", "/user");
     }
 
-    repoInfo() {
-      return this.call("GET", this.r(""));
-    }
-
     async head() {
       const ref = await this.call("GET", this.r("/git/ref/heads/" + encodeURIComponent(this.branch)));
       const commit = await this.call("GET", this.r("/git/commits/" + ref.object.sha));
@@ -64,42 +65,21 @@
       return bytesFromBase64(b.content);
     }
 
-    async shaAt(path, commit) {
-      try {
-        const c = await this.call("GET", this.r("/contents/" + encodePath(path) + "?ref=" + commit));
-        return Array.isArray(c) ? null : c.sha;
-      } catch (err) {
-        if (err.status === 404) return null;
-        throw err;
-      }
+    // The newest text of a file on the branch, with its blob sha: { text, sha }.
+    async file(path) {
+      const c = await this.call("GET", this.r("/contents/" + encodePath(path) + "?ref=" + encodeURIComponent(this.branch)));
+      const bytes = c.encoding === "base64" && c.content ? bytesFromBase64(c.content) : await this.blob(c.sha);
+      return { text: new TextDecoder().decode(bytes), sha: c.sha };
     }
 
-    // The commit object only: the branch does not show it until moveRef.
-    async makeCommit(head, entries, message) {
-      const tree = await this.call("POST", this.r("/git/trees"), { base_tree: head.tree, tree: entries });
-      const commit = await this.call("POST", this.r("/git/commits"), { message, tree: tree.sha, parents: [head.commit] });
-      return { commit: commit.sha, tree: tree.sha };
-    }
-
-    // Fast forward only: 422 when the branch is not an ancestor of sha.
-    moveRef(sha) {
-      return this.call("PATCH", this.r("/git/refs/heads/" + encodeURIComponent(this.branch)), { sha, force: false });
-    }
-
-    // "ahead" or "identical": base is in the history of head. "behind" or "diverged": it is not.
-    async compare(base, head) {
-      return (await this.call("GET", this.r("/compare/" + base + "..." + head + "?per_page=1"))).status;
-    }
-
-    commits(path, page) {
-      const q = "?sha=" + encodeURIComponent(this.branch) + "&per_page=30&page=" + (page || 1) + (path ? "&path=" + encodeURIComponent(path) : "");
-      return this.call("GET", this.r("/commits" + q));
-    }
-
-    commit(sha) {
-      return this.call("GET", this.r("/commits/" + sha));
+    // One commit that writes the file, only when the file on the branch still has the blob sha: else a 409.
+    // Returns { commit, tree } of the new commit.
+    async putFile(path, text, sha, message) {
+      const res = await this.call("PUT", this.r("/contents/" + encodePath(path)), { message, content: base64(text), sha, branch: this.branch });
+      return { commit: res.commit.sha, tree: res.commit.tree.sha };
     }
   }
 
-  window.GitHub = GitHub;
-})();
+  if (typeof module === "object" && module.exports) module.exports = GitHub;
+  else root.GitHub = GitHub;
+})(this);
