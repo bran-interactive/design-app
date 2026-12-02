@@ -1,27 +1,132 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const GitHub = require("./github.js");
 const Save = require("./save.js");
 
-test("newest: an older call is not current once a later call began", () => {
-  const load = Save.newest();
-  const first = load();
-  assert.equal(first(), true);
-  const second = load();
-  assert.equal(first(), false);
-  assert.equal(second(), true);
+// A fake GitHub of one branch: the contents API reads and writes files; a write with an old sha gets a 409.
+// before(n): runs before the n-th write is answered (another person saves in between).
+function fakeRepo(files, before) {
+  const state = { files: Object.assign({}, files), sha: {}, reads: 0, writes: [], n: 0 };
+  const shaOf = (text) => crypto.createHash("sha1").update(text).digest("hex");
+  Object.keys(state.files).forEach((p) => { state.sha[p] = shaOf(state.files[p]); });
+  state.set = (p, text) => { state.files[p] = text; state.sha[p] = shaOf(text); };
+  global.fetch = async (url, init) => {
+    const m = /\/repos\/o\/r\/contents\/([^?]+)/.exec(url);
+    const p = decodeURIComponent(m[1]);
+    const json = (status, body) => ({ ok: status < 300, status, statusText: "", json: async () => body });
+    if (init.method === "GET") {
+      state.reads++;
+      assert.ok(url.endsWith("?ref=main"));
+      if (!(p in state.files)) return json(404, { message: "Not Found" });
+      return json(200, { sha: state.sha[p], encoding: "base64", content: Buffer.from(state.files[p]).toString("base64") });
+    }
+    const body = JSON.parse(init.body);
+    if (before) before(state.n++, state);
+    assert.equal(body.branch, "main");
+    if (body.sha !== state.sha[p]) return json(409, { message: p + " does not match " + body.sha });
+    const text = Buffer.from(body.content, "base64").toString("utf8");
+    state.set(p, text);
+    state.writes.push({ path: p, message: body.message, text });
+    return json(200, { commit: { sha: "c" + state.writes.length, tree: { sha: "t" + state.writes.length } } });
+  };
+  return state;
+}
+
+const AT = "2026-12-02 10:00";
+const rowLine = (code, extra) => "    " + JSON.stringify(Object.assign({ code, title: "Row é " + code, area: "A", topic: "t", status: "Undecided", at: "x", by: "y", replaces: [], blockedBy: [], review: "", reason: "" }, extra));
+const decisions = (lines) => "{\n  \"codeRepo\": \"\",\n  \"areas\": [],\n  \"rows\": [\n" + lines.join(",\n") + "\n  ]\n}\n";
+const gh = () => new GitHub("t0ken", "o/r", "main");
+
+test("a status change reads the newest file and writes it with its sha in one commit", async () => {
+  const repo = fakeRepo({ "g/decisions.json": decisions([rowLine("DEC-00001"), rowLine("DEC-00002", { replaces: ["DEC-00001"] })]) });
+  const res = await Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00002", to: "Decided", by: "me", at: AT });
+  assert.deepEqual(res.head, { commit: "c1", tree: "t1" });
+  assert.deepEqual(res.changed, ["DEC-00002", "DEC-00001"]);
+  assert.equal(repo.writes.length, 1);
+  assert.equal(repo.writes[0].message, "Save: DEC-00002 Decided\n\n- DEC-00001 Removed: replaced by DEC-00002\n");
+  const rows = JSON.parse(repo.files["g/decisions.json"]).rows;
+  assert.equal(rows[0].title, "Row é DEC-00001");
+  assert.deepEqual([rows[0].status, rows[0].reason, rows[1].status], ["Removed", "replaced by DEC-00002", "Decided"]);
 });
 
-test("newest: each kind of call has its own counter", () => {
-  const load = Save.newest(), rebase = Save.newest();
-  const l = load();
-  rebase();
-  assert.equal(l(), true);
+test("a conflict answer: the save reads again, applies the one change to the new text, and writes", async () => {
+  const path = "g/decisions.json";
+  const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002")]) }, (n, state) => {
+    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Proposed", by: "other" })));
+  });
+  const res = await Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Review", review: "pages/x.md", by: "me", at: AT });
+  assert.equal(repo.reads, 2);
+  assert.equal(repo.writes.length, 1);
+  assert.deepEqual(res.head, { commit: "c1", tree: "t1" });
+  const rows = JSON.parse(repo.files[path]).rows;
+  assert.deepEqual([rows[0].status, rows[0].by], ["Proposed", "other"]);
+  assert.deepEqual([rows[1].status, rows[1].review, rows[1].by, rows[1].at], ["Review", "pages/x.md", "me", AT]);
 });
 
-test("sentDraft: a draft goes only while it has the text that the save read", () => {
-  assert.equal(Save.sentDraft({ text: "a" }, "a"), true);
-  assert.equal(Save.sentDraft({ text: "b" }, "a"), false);
-  assert.equal(Save.sentDraft({ text: "b" }, null), false);
-  assert.equal(Save.sentDraft(undefined, null), false);
-  assert.equal(Save.sentDraft({ deleted: true }, null), false);
+test("a rule that the newer text breaks stops the save with a plain error and no write", async () => {
+  const path = "g/decisions.json";
+  const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001")]) }, (n, state) => {
+    state.set(path, state.files[path].replace("\"Undecided\"", "\"Decided\""));
+  });
+  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00001", to: "Proposed", by: "me", at: AT }), /Decided\. Only a change to Removed/);
+  assert.equal(repo.writes.length, 0);
+});
+
+test("conflict answers each time: a bounded number of tries, then a plain error", async () => {
+  const path = "g/decisions.json";
+  const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002")]) }, (n, state) => {
+    state.set(path, state.files[path].replace(/"by":"[^"]*"/, "\"by\":\"other" + n + "\""));
+  });
+  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Proposed", by: "me", at: AT }), /Other saves came in/);
+  assert.equal(repo.reads, 4);
+  assert.equal(repo.writes.length, 0);
+});
+
+test("an error that is not a conflict stops at once", async () => {
+  fakeRepo({});
+  await assert.rejects(Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00001", to: "Proposed", by: "me", at: AT }), /404/);
+});
+
+const el = (id, version, extra) => Object.assign({ id, type: "rectangle", x: 0, y: 0, width: 10, height: 10, version }, extra);
+const board = (elements, extra) => JSON.stringify(Object.assign({ type: "excalidraw", version: 2, source: "s", elements, appState: { viewBackgroundColor: "#ffffff" }, files: {} }, extra), null, 2) + "\n";
+
+test("board merge: both lists by id, the higher version of each; deleted elements go", () => {
+  const base = board([el("a", 1), el("b", 1), el("c", 1), el("d", 1)]);
+  const theirs = board([el("a", 3, { x: 30 }), el("b", 1), el("c", 1), el("d", 1), el("t", 1)]);
+  const mine = board([el("a", 2, { x: 20 }), el("b", 4, { x: 40 }), el("c", 2, { isDeleted: true }), el("d", 1), el("m", 1)]);
+  const out = JSON.parse(Save.mergeBoard(base, theirs, mine));
+  assert.deepEqual(out.elements, [el("a", 3, { x: 30 }), el("b", 4, { x: 40 }), el("d", 1), el("m", 1), el("t", 1)]);
+});
+
+test("board merge: no change on the remote since base: the board as mine; the same version: mine", () => {
+  const base = board([el("a", 1)]);
+  const mine = board([el("a", 1, { x: 5 }), el("b", 2, { isDeleted: true })], { appState: { viewBackgroundColor: "#000000" } });
+  assert.equal(Save.mergeBoard(base, base, mine), board([el("a", 1, { x: 5 })], { appState: { viewBackgroundColor: "#000000" } }));
+  const theirs = board([el("a", 1, { x: 9 }), el("z", 1)]);
+  assert.deepEqual(JSON.parse(Save.mergeBoard(base, theirs, mine)).elements, [el("a", 1, { x: 5 }), el("z", 1)]);
+});
+
+test("board merge: an element with no id stays unless base has it as it is; files of both stay", () => {
+  const plain = { type: "text", x: 1, y: 2, text: "hi" };
+  const base = board([plain]);
+  const theirs = board([plain, { type: "text", x: 3, y: 4, text: "new" }], { files: { f1: { id: "f1" } } });
+  const mine = board([el("done", 1, { type: "text", text: "hi" })], { files: { f2: { id: "f2" } } });
+  const out = JSON.parse(Save.mergeBoard(base, theirs, mine));
+  assert.deepEqual(out.elements, [el("done", 1, { type: "text", text: "hi" }), { type: "text", x: 3, y: 4, text: "new" }]);
+  assert.deepEqual(Object.keys(out.files), ["f1", "f2"]);
+});
+
+test("a board save with a conflict answer merges with the newer board and writes", async () => {
+  const path = "g/boards/b.excalidraw";
+  const base = board([el("a", 1), el("b", 1)]);
+  const repo = fakeRepo({ [path]: base }, (n, state) => {
+    if (n === 0) state.set(path, board([el("a", 1), el("b", 5, { x: 50 }), el("t", 1)]));
+  });
+  const res = await Save.saveBoard(gh(), path, base, board([el("a", 2, { x: 20 }), el("b", 1)]));
+  assert.equal(repo.reads, 2);
+  assert.equal(repo.writes.length, 1);
+  assert.equal(repo.writes[0].message, "Save: board " + path + "\n");
+  assert.deepEqual(JSON.parse(repo.files[path]).elements, [el("a", 2, { x: 20 }), el("b", 5, { x: 50 }), el("t", 1)]);
+  assert.equal(res.text, repo.files[path]);
 });
