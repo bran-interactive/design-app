@@ -95,11 +95,11 @@
       games.push({ game: gameOf(p), path: p, data, error });
     }
     const index = new Map();
-    games.forEach((g) => { if (g.data) Decisions.views(g.data).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
+    games.forEach((g) => { if (g.data) Decisions.views(g.data).concat(Decisions.questions(g.data)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
     S.dec = { games, index };
     document.querySelectorAll("#files [data-count]").forEach((el) => {
       const g = games.find((x) => x.game === el.getAttribute("data-count"));
-      const n = g && g.data ? Decisions.attention(Decisions.views(g.data)) : 0;
+      const n = g && g.data ? Decisions.attention(Decisions.views(g.data), Decisions.questions(g.data)) : 0;
       el.textContent = n ? String(n) : "";
     });
     document.querySelectorAll("#files [data-rows]").forEach((el) => {
@@ -213,7 +213,7 @@
 
   function route() {
     const raw = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
-    const m = /^(.+)@(DEC-\d{5})$/.exec(raw);
+    const m = /^(.+)@((?:DEC|QUE)-\d{5})$/.exec(raw);
     S.focus = m ? m[2] : null;
     if (m && m[1] === S.path && S.redraw) { focusDecision(S.focus); return; }
     open((m ? m[1] : raw) || C.home);
@@ -276,13 +276,13 @@
     const hits = [];
     while (walk.nextNode()) {
       const n = walk.currentNode;
-      if (/DEC-\d{5}/.test(n.nodeValue) && !n.parentNode.closest("pre, a")) hits.push(n);
+      if (/(?:DEC|QUE)-\d{5}/.test(n.nodeValue) && !n.parentNode.closest("pre, a")) hits.push(n);
     }
     hits.forEach((n) => {
       const out = document.createDocumentFragment();
       const text = n.nodeValue;
       let last = 0;
-      text.replace(/DEC-\d{5}/g, (code, at) => {
+      text.replace(/(?:DEC|QUE)-\d{5}/g, (code, at) => {
         const hit = S.dec.index.get(code);
         const chip = document.createElement(hit ? "a" : "span");
         chip.className = "dec-chip " + (hit ? Decisions.statusClass(hit.row.status) : "unknown");
@@ -291,7 +291,7 @@
         st.className = "st";
         st.textContent = hit ? hit.row.status : "unknown";
         chip.appendChild(st);
-        if (hit) { chip.href = decHref(code); chip.title = hit.row.title; } else chip.title = "Unknown decision";
+        if (hit) { chip.href = decHref(code); chip.title = hit.row.title; } else chip.title = "Unknown code";
         out.append(text.slice(last, at), chip);
         last = at + code.length;
         return code;
@@ -329,9 +329,15 @@
 
   function decLink(code) {
     const href = decHref(code);
-    return href ? "<a class=\"dec-link\" href=\"" + esc(href) + "\">" + esc(code) + "</a>" : "<span class=\"dec-unknown\" title=\"Unknown decision\">" + esc(code) + "</span>";
+    return href ? "<a class=\"dec-link\" href=\"" + esc(href) + "\">" + esc(code) + "</a>" : "<span class=\"dec-unknown\" title=\"Unknown code\">" + esc(code) + "</span>";
   }
-  function decText(text) { return esc(text).replace(/DEC-\d{5}/g, (c) => decLink(c)); }
+  // A code with its status, as the chips of a page.
+  function decChip(code) {
+    const hit = S.dec.index.get(code);
+    if (!hit) return decLink(code);
+    return "<a class=\"dec-chip " + esc(Decisions.statusClass(hit.row.status)) + "\" href=\"" + esc(decHref(code)) + "\" title=\"" + esc(hit.row.title) + "\">" + esc(code) + " <span class=\"st\">" + esc(hit.row.status) + "</span></a>";
+  }
+  function decText(text) { return esc(text).replace(/(?:DEC|QUE)-\d{5}/g, (c) => decLink(c)); }
   function field(f, n) { const el = f.elements.namedItem(n); return el ? el.value : null; }
 
   function reviewLink(v) {
@@ -369,6 +375,22 @@
     return map;
   }
 
+  // Code -> the open issues of the org of repo whose "Blocked by:" line names it: [{ url, label, title }]. One search
+  // call; when it fails, an empty map.
+  async function waiting(repo) {
+    const org = repo.split("/")[0], map = new Map();
+    if (!org) return map;
+    try {
+      const res = await S.gh.call("GET", "/search/issues?per_page=100&q=" + encodeURIComponent("org:" + org + " is:issue is:open \"Blocked by\" in:body"));
+      res.items.forEach((it) => {
+        const from = it.repository_url.split("/").slice(-2).join("/");
+        const label = (from === repo ? "" : from.split("/")[1]) + "#" + it.number;
+        Decisions.blockedByCodes(it.body).forEach((c) => { if (!map.has(c)) map.set(c, []); map.get(c).push({ url: it.html_url, label, title: it.title }); });
+      });
+    } catch (err) { map.clear(); }
+    return map;
+  }
+
   function focusDecision(code) {
     const tr = code && document.getElementById("dec-" + code);
     if (!tr) { if (code) toast(code + " is not in this table."); return; }
@@ -392,12 +414,19 @@
     setTools(p);
     main.innerHTML = "<div class=\"decs\"></div>";
     const box = $(".decs", main);
-    let data = null, cites = null, repo = "";
+    let data = null, cites = null, repo = "", issues = null;
     const fillCites = () => {
       if (!cites) return;
       box.querySelectorAll("[data-cite]").forEach((td) => {
         const l = cites.get(td.getAttribute("data-cite")) || [];
         td.innerHTML = l.length ? l.map(citeLink).join("<br>") : "<span class=\"hint\">none</span>";
+      });
+    };
+    const fillIssues = () => {
+      if (!issues) return;
+      box.querySelectorAll("[data-issues]").forEach((el) => {
+        const l = issues.get(el.getAttribute("data-issues")) || [];
+        el.innerHTML = l.length ? "Waiting issues " + l.map((i) => "<a target=\"_blank\" rel=\"noopener\" href=\"" + esc(i.url) + "\" title=\"" + esc(i.title) + "\">" + esc(i.label) + "</a>").join(" ") : "";
       });
     };
     // In code: the score of an agent (0 to 10) and its note, or the state of the earlier rows and their issues. A Removed
@@ -413,6 +442,7 @@
       const der = Decisions.derived(data, r);
       const codes = (l) => l.map(decLink).join(", ");
       const links = [];
+      if (der.from.length) links.push("From " + codes(der.from));
       if (r.replaces.length) links.push("Replaces " + codes(r.replaces));
       if (r.blockedBy.length) links.push("Blocked by " + codes(r.blockedBy));
       if (r.review) links.push("Review " + reviewLink(r.review));
@@ -425,13 +455,39 @@
         "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + "</td>" +
         "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (r.status === "Removed" ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
         "<td class=\"c-when\">" + esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span></td>" +
-        "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "</td>" +
+        "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(r.code) + "\"></div></td>" +
         (r.status === "Removed" ? "<td class=\"c-state\"></td>" : "<td class=\"c-state\" data-label=\"In code\">" + inCode(r) + "</td>") +
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(r.code) + "\"><span class=\"hint\">...</span></td></tr>";
     };
+    // A question: what helps to answer it; when Answered, the answer, its decisions with their status, and whether it
+    // is settled. No status menu: agents write questions.
+    const questionHtml = (q) => {
+      const der = Decisions.derived(data, q);
+      const links = [];
+      if (q.review) links.push("Review " + reviewLink(q.review));
+      if (q.status === "Answered") {
+        const r = Decisions.ready(S.dec.games.filter((x) => x.data).map((x) => x.data), q.code);
+        links.push("Answer: " + decText(q.answer));
+        if (q.decisions.length) links.push("Decisions " + q.decisions.map(decChip).join(" "));
+        links.push(r.ready ? "<span class=\"settled\">Settled</span>" : "Not settled: " + decText(r.text.replace(/^QUE-\d{5}:?\s*/, "")));
+      }
+      if (q.reason) links.push("Reason: " + decText(q.reason));
+      if (der.blocks.length) links.push("Blocks " + der.blocks.map(decLink).join(", "));
+      return "<tr id=\"dec-" + esc(q.code) + "\" class=\"que\" data-code=\"" + esc(q.code) + "\" data-status=\"" + esc(q.status) + "\">" +
+        "<td class=\"c-code\">" + decLink(q.code) + "</td>" +
+        "<td class=\"c-main\"><b>" + esc(q.title) + "</b>" + (q.description ? "<div class=\"desc\">" + decText(q.description) + "</div>" : "") + "</td>" +
+        "<td class=\"c-status\"><span class=\"chip " + esc(Decisions.statusClass(q.status)) + "\">" + esc(q.status || "no status") + "</span></td>" +
+        "<td class=\"c-when\">" + esc(q.at) + " <span class=\"hint\">" + esc(q.by) + "</span></td>" +
+        "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(q.code) + "\"></div></td>" +
+        "<td class=\"c-state\"></td>" +
+        "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(q.code) + "\"><span class=\"hint\">...</span></td></tr>";
+    };
     const thead = "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
-    const counts = (rows) => total(rows.length, "Rows") + (Decisions.attention(rows) ? "<span class=\"count\" title=\"Need attention\">" + Decisions.attention(rows) + "</span>" : "");
-    const table = (rows) => "<table class=\"dec-table\">" + thead + "<tbody>" + rows.map(rowHtml).join("") + "</tbody></table>";
+    const counts = (rows, qs) => total(rows.length + qs.length, "Rows and questions") + (Decisions.attention(rows, qs) ? "<span class=\"count\" title=\"Need attention\">" + Decisions.attention(rows, qs) + "</span>" : "");
+    // Open questions first, then the rows, then the Answered and Dropped questions.
+    const table = (tp) => "<table class=\"dec-table\">" + thead + "<tbody>" + tp.questions.filter((q) => q.status === "Open").map(questionHtml).join("") +
+      tp.rows.map(rowHtml).join("") + tp.questions.filter((q) => q.status !== "Open").map(questionHtml).join("") + "</tbody></table>";
+    const all = (s, k) => [].concat(...s.topics.map((tp) => tp[k]));
     const draw = (focus) => {
       const g = S.dec.games.find((x) => x.path === p);
       if (!g || !g.data) return;
@@ -439,22 +495,23 @@
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
       const secs = Decisions.sections(data);
       const bad = Decisions.unreadable(data);
-      box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + counts(Decisions.views(data)) +
+      box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + counts(Decisions.views(data), Decisions.questions(data)) +
         (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") +
         "<span class=\"grow\"></span>" + pickHtml("search") + allButton(".decs") + "</div>" +
-        (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable rows</span><span class=\"count\">" + bad.length + "</span>",
-          bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable row</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
+        (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable items</span><span class=\"count\">" + bad.length + "</span>",
+          bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable item</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
-          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts([].concat(...s.topics.map((tp) => tp.rows))),
-          (s.flat ? s.topics.map((tp) => table(tp.rows)).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
-            "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(tp.rows), table(tp.rows), false, "dec-topic")).join("")) || "<p class=\"hint\">No rows.</p>",
+          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts(all(s, "rows"), all(s, "questions")),
+          (s.flat ? s.topics.map(table).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
+            "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(tp.rows, tp.questions), table(tp), false, "dec-topic")).join("")) || "<p class=\"hint\">No rows.</p>",
           false, "dec-area")).join("") : "<p class=\"empty\">No decisions yet.</p>");
       const search = $("[data-pick=search]", box);
       $("input", search).placeholder = "Search: code or words";
-      $("input", search).setAttribute("aria-label", "Search the decisions");
-      wirePick(search, () => fileRows(p), [], (code) => { $("input", search).value = ""; $("input", search).blur(); S.focus = code; focusDecision(code); });
+      $("input", search).setAttribute("aria-label", "Search the decisions and questions");
+      wirePick(search, () => fileItems(p), [], (code) => { $("input", search).value = ""; $("input", search).blur(); S.focus = code; focusDecision(code); });
       syncAll();
       fillCites();
+      fillIssues();
       if (focus) focusDecision(focus);
     };
     box.addEventListener("click", (e) => {
@@ -468,6 +525,7 @@
     S.redraw = draw;
     S.cleanup = () => { S.redraw = null; closeMenu(); };
     draw(S.focus);
+    waiting(typeof g0.data.codeRepo === "string" ? g0.data.codeRepo : "").then((m) => { issues = m; if (S.redraw === draw) fillIssues(); });
     citations().then((m) => {
       cites = m;
       if (S.redraw !== draw) return;
@@ -641,6 +699,7 @@
   function pickHome(list) { return list.closest(".popmenu") || list.parentNode; }
 
   function fileRows(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.data) : []; }
+  function fileItems(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.data).concat(Decisions.questions(g.data)) : []; }
   function allRows() { return [...S.dec.index.values()].map((h) => h.row); }
 
   // A decision picker: the chosen codes (el.codes) as chips with a ×, and an input that searches rows().
@@ -654,7 +713,7 @@
     const chips = () => {
       picked.innerHTML = el.codes.map((c) => {
         const hit = S.dec.index.get(c);
-        return "<span class=\"chip pchip " + esc(hit ? Decisions.statusClass(hit.row.status) : "") + "\" title=\"" + esc(hit ? hit.row.title : "Unknown decision") + "\">" + esc(c) + "<button type=\"button\" data-x=\"" + esc(c) + "\" aria-label=\"Remove " + esc(c) + "\">&times;</button></span>";
+        return "<span class=\"chip pchip " + esc(hit ? Decisions.statusClass(hit.row.status) : "") + "\" title=\"" + esc(hit ? hit.row.title : "Unknown code") + "\">" + esc(c) + "<button type=\"button\" data-x=\"" + esc(c) + "\" aria-label=\"Remove " + esc(c) + "\">&times;</button></span>";
       }).join("");
     };
     picked.addEventListener("click", (e) => {
@@ -805,7 +864,7 @@
   }
   window.addEventListener("message", (e) => {
     const code = e.data && e.data.dec;
-    if (typeof code !== "string" || !/^DEC-\d{5}$/.test(code) || !fromFrame(e.source)) return;
+    if (typeof code !== "string" || !/^(?:DEC|QUE)-\d{5}$/.test(code) || !fromFrame(e.source)) return;
     const href = decHref(code);
     if (href) location.hash = href;
   });

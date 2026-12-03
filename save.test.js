@@ -53,14 +53,14 @@ test("a status change reads the newest file and writes it with its sha in one co
 test("a conflict answer: the save reads again, applies the one change to the new text, and writes", async () => {
   const path = "g/decisions.json";
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002")]) }, (n, state) => {
-    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Proposed", by: "other" })));
+    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Decided", by: "other" })));
   });
   const res = await Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Review", review: "pages/x.md", by: "me", at: AT });
   assert.equal(repo.reads, 2);
   assert.equal(repo.writes.length, 1);
   assert.deepEqual(res.head, { commit: "c1", tree: "t1" });
   const rows = JSON.parse(repo.files[path]).rows;
-  assert.deepEqual([rows[0].status, rows[0].by], ["Proposed", "other"]);
+  assert.deepEqual([rows[0].status, rows[0].by], ["Decided", "other"]);
   assert.deepEqual([rows[1].status, rows[1].review, rows[1].by, rows[1].at], ["Review", "pages/x.md", "me", AT]);
 });
 
@@ -69,7 +69,7 @@ test("a rule that the newer text breaks stops the save with a plain error and no
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001")]) }, (n, state) => {
     state.set(path, state.files[path].replace("\"Undecided\"", "\"Decided\""));
   });
-  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00001", to: "Proposed", by: "me", at: AT }), /Decided\. Only a change to Removed/);
+  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00001", to: "Review", review: "x", by: "me", at: AT }), /Decided\. Only a change to Removed/);
   assert.equal(repo.writes.length, 0);
 });
 
@@ -78,14 +78,14 @@ test("conflict answers each time: a bounded number of tries, then a plain error"
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002")]) }, (n, state) => {
     state.set(path, state.files[path].replace(/"by":"[^"]*"/, "\"by\":\"other" + n + "\""));
   });
-  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Proposed", by: "me", at: AT }), /Other saves came in/);
+  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Decided", by: "me", at: AT }), /Other saves came in/);
   assert.equal(repo.reads, 4);
   assert.equal(repo.writes.length, 0);
 });
 
 test("an error that is not a conflict stops at once", async () => {
   fakeRepo({});
-  await assert.rejects(Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00001", to: "Proposed", by: "me", at: AT }), /404/);
+  await assert.rejects(Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00001", to: "Decided", by: "me", at: AT }), /404/);
 });
 
 const el = (id, version, extra) => Object.assign({ id, type: "rectangle", x: 0, y: 0, width: 10, height: 10, version }, extra);
@@ -141,7 +141,7 @@ test("a board save with a conflict answer merges with the newer board and writes
 test("replaces saves through the same read, apply and write, with a conflict answer in between", async () => {
   const path = "g/decisions.json";
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002"), rowLine("DEC-00003")]) }, (n, state) => {
-    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Proposed", by: "other" })));
+    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Decided", by: "other" })));
   });
   const res = await Save.saveReplaces(gh(), path, { code: "DEC-00003", replaces: ["DEC-00001", "DEC-00002"] });
   assert.equal(repo.reads, 2);
