@@ -1,16 +1,24 @@
 (function (root) {
-  const STATUSES = ["Undecided", "Proposed", "Need Decision", "Review", "Blocked", "Decided", "Removed"];
-  const ORDER = ["Undecided", "Need Decision", "Blocked", "Review", "Proposed", "Decided", "Removed"];
-  const ATTENTION = ["Undecided", "Need Decision", "Blocked", "Review", "Proposed"];
+  const STATUSES = ["Undecided", "Review", "Blocked", "Decided", "Removed"];
+  const ORDER = ["Undecided", "Blocked", "Review", "Decided", "Removed"];
+  const ATTENTION = ["Undecided", "Blocked", "Review"];
+  const Q_STATUSES = ["Open", "Answered", "Dropped"];
   const TEXTS = ["code", "title", "description", "area", "topic", "status", "at", "by", "review", "reason", "codeState", "codeNote"];
   const LISTS = ["replaces", "blockedBy", "issues"];
+  const Q_TEXTS = ["code", "title", "description", "area", "topic", "status", "at", "by", "answer", "reason", "review"];
   const ONE = /^DEC-\d{5}$/;
-  const NEEDS = { Review: "review", Blocked: "blockedBy", Removed: "reason" };
+  const QUE = /^QUE-\d{5}$/;
+  const ANY = /^(?:DEC|QUE)-\d{5}$/;
+  const AT = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+  const NEEDS = { Review: "review", Blocked: "blockedBy", Removed: "reason", Dropped: "reason" };
+  // The fields of an item of the file, in the order of a new item: text, a list of codes, or a score (null or 0 to 10).
+  const ROW_FIELDS = { code: "text", title: "text", description: "text", area: "text", topic: "text", status: "text", at: "text", by: "text", replaces: "list", blockedBy: "list", review: "text", reason: "text", codeScore: "score", codeChecked: "text", codeNote: "text" };
+  const Q_FIELDS = { code: "text", title: "text", description: "text", area: "text", topic: "text", status: "text", at: "text", by: "text", answer: "text", decisions: "list", reason: "text", review: "text" };
 
   function fail(message) { throw new Error(message); }
   function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
-  function codeNum(code) { return ONE.test(code) ? Number(code.slice(4)) : 0; }
-  function codesIn(text) { return [...new Set(String(text || "").match(/DEC-\d{5}/g) || [])]; }
+  function codeNum(code) { return ANY.test(code) ? Number(code.slice(4)) : 0; }
+  function codesIn(text) { return [...new Set(String(text || "").match(/(?:DEC|QUE)-\d{5}/g) || [])]; }
   function statusClass(status) { return "st-" + String(status || "").toLowerCase().replace(/\s+/g, "-"); }
 
   // A row the app can use: an object with a code and the known fields of the right type (or absent).
@@ -31,18 +39,30 @@
     return row;
   }
   function views(data) { return data.rows.filter(readable).map(view); }
-  function unreadable(data) { return data.rows.filter((r) => !readable(r)); }
+  // A question the app can use, as a row: a QUE- code and the known fields of the right type (or absent).
+  function readableQuestion(q) {
+    return isObj(q) && typeof q.code === "string" && QUE.test(q.code) &&
+      Q_TEXTS.every((k) => q[k] === undefined || q[k] === null || typeof q[k] === "string") &&
+      (q.decisions === undefined || q.decisions === null || Array.isArray(q.decisions));
+  }
+  function questionView(q) {
+    const out = Object.assign({}, q);
+    Q_TEXTS.forEach((k) => { out[k] = typeof q[k] === "string" ? q[k] : ""; });
+    out.decisions = Array.isArray(q.decisions) ? q.decisions.map(String) : [];
+    return out;
+  }
+  function questions(data) { return data.questions.filter(readableQuestion).map(questionView); }
+  function unreadable(data) { return data.rows.filter((r) => !readable(r)).concat(data.questions.filter((q) => !readableQuestion(q))); }
   function areaList(data) {
     return data.areas.filter(isObj).map((a) => ({ name: typeof a.name === "string" ? a.name : "", topics: Array.isArray(a.topics) ? a.topics.filter((t) => typeof t === "string") : [] }));
   }
 
-  // Only the top level must be an object with lists for areas and rows.
+  // Only the top level must be an object with lists for areas, questions and rows.
   function parse(text) {
     const raw = text && text.trim() ? JSON.parse(text) : {};
     if (!isObj(raw)) fail("The decisions file is not a JSON object.");
-    if (raw.areas !== undefined && !Array.isArray(raw.areas)) fail("\"areas\" is not a list.");
-    if (raw.rows !== undefined && !Array.isArray(raw.rows)) fail("\"rows\" is not a list.");
-    return Object.assign({}, raw, { codeRepo: raw.codeRepo === undefined ? "" : raw.codeRepo, areas: (raw.areas || []).slice(), rows: (raw.rows || []).slice() });
+    ["areas", "questions", "rows"].forEach((k) => { if (raw[k] !== undefined && !Array.isArray(raw[k])) fail("\"" + k + "\" is not a list."); });
+    return Object.assign({}, raw, { codeRepo: raw.codeRepo === undefined ? "" : raw.codeRepo, areas: (raw.areas || []).slice(), questions: (raw.questions || []).slice(), rows: (raw.rows || []).slice() });
   }
 
   function stamp(date) {
@@ -53,6 +73,7 @@
   }
 
   function find(data, code) { return data.rows.find((r) => readable(r) && r.code === code) || null; }
+  function findQuestion(data, code) { return data.questions.find((q) => readableQuestion(q) && q.code === code) || null; }
 
   function targets(row) {
     if (row.status === "Removed") return [];
@@ -146,8 +167,8 @@
   }
 
   // The status change of one row, on the text of the file. op: { code, to, by, at, review | blockedBy | reason }.
-  // exists(code): true when the code is a row of another decisions file. Returns { text, changed: [codes] }; only the
-  // lines of the changed rows differ. Throws, and changes nothing, when a rule forbids it.
+  // exists(code): true when the code is a row or a question of another decisions file. Returns { text, changed: [codes] };
+  // only the lines of the changed rows differ. Throws, and changes nothing, when a rule forbids it.
   function setStatus(text, op, exists) {
     const data = parse(text);
     const row = rowOf(data, op.code);
@@ -159,11 +180,11 @@
     const need = needs(op.to);
     if (need === "blockedBy") {
       const codes = [...new Set((Array.isArray(op.blockedBy) ? op.blockedBy : []).map((c) => String(c).trim()).filter(Boolean))];
-      if (!codes.length) fail("Blocked needs a blocking row.");
+      if (!codes.length) fail("Blocked needs a blocking row or question.");
       codes.forEach((c) => {
-        if (!ONE.test(c)) fail("Blocked by: " + c + " is not a code like DEC-00012.");
+        if (!ANY.test(c)) fail("Blocked by: " + c + " is not a code like DEC-00012 or QUE-00012.");
         if (c === row.code) fail(row.code + " cannot block itself.");
-        if (!find(data, c) && !(exists && exists(c))) fail(c + " is not a row of a decisions table.");
+        if (!find(data, c) && !findQuestion(data, c) && !(exists && exists(c))) fail(c + " is not a row or a question of a decisions table.");
       });
       set.blockedBy = codes;
     } else if (need) {
@@ -206,50 +227,329 @@
     return view(raw);
   }
 
+  function questionOf(data, code) {
+    const raw = findQuestion(data, code);
+    if (!raw) fail(data.questions.some((q) => isObj(q) && q.code === code) ? code + " is an unreadable question. Fix its line first." : code + " is not a question of this table.");
+    return questionView(raw);
+  }
+
   function change(text, changes) {
     const lines = text.split("\n");
     changes.forEach((c) => { const i = rowLine(lines, c.code); lines[i] = setFields(lines[i], c.set); });
     return { text: lines.join("\n"), changed: changes.map((c) => c.code) };
   }
 
+  function clean(v) { return String(v === undefined || v === null ? "" : v).trim(); }
+  function codeList(list) { return [...new Set((Array.isArray(list) ? list : []).map(clean).filter(Boolean))]; }
+
+  // The rule breaks of one item of a table, as texts. kind: "row" or "question". areas: areaList of its table.
+  function itemFindings(x, kind, areas) {
+    const fields = kind === "row" ? ROW_FIELDS : Q_FIELDS, statuses = kind === "row" ? STATUSES : Q_STATUSES;
+    const out = [];
+    const need = (ok, text) => { if (!ok) out.push(text); };
+    Object.keys(fields).forEach((k) => {
+      const v = x[k], t = fields[k];
+      if (!(k in x)) out.push("has no " + k);
+      else if (t === "text") need(typeof v === "string", k + " is not a text");
+      else if (t === "list") need(Array.isArray(v) && v.every((c) => typeof c === "string"), k + " is not a list of codes");
+      else need(v === null || (typeof v === "number" && v >= 0 && v <= 10), k + " is not null or a number from 0 to 10");
+    });
+    const v = kind === "row" ? view(x) : questionView(x);
+    need((kind === "row" ? ONE : QUE).test(v.code), "code is not like " + (kind === "row" ? "DEC-00012" : "QUE-00012"));
+    need(statuses.includes(v.status), "status " + JSON.stringify(v.status) + " is not a status of a " + kind + " (" + statuses.join(", ") + ")");
+    const area = areas.find((a) => a.name === v.area);
+    if (!area) out.push("area " + JSON.stringify(v.area) + " is not in areas (" + areas.map((a) => a.name).join(", ") + ")");
+    else if (area.topics.length) need(area.topics.includes(v.topic), "topic " + JSON.stringify(v.topic) + " is not a topic of " + v.area + " (" + area.topics.join(", ") + ")");
+    else need(v.topic === "", "topic " + JSON.stringify(v.topic) + ": " + v.area + " has no topics; the topic is \"\"");
+    need(AT.test(v.at), "at " + JSON.stringify(v.at) + " is not like 2026-12-01 08:23");
+    need(v.title.trim(), "title is empty");
+    need(v.by.trim(), "by is empty");
+    need(v.status === "Removed" || v.title.length <= 60, "title has " + v.title.length + " characters; the max is 60");
+    if (kind === "row") {
+      need(!ATTENTION.includes(v.status) || !(v.title + v.description).includes("?"), v.status + " row has a ? in its title or description: a decision is a fact; ask the question as a QUE- item");
+      need(v.status !== "Review" || v.review.trim(), "Review needs a review link");
+      need(v.status !== "Blocked" || v.blockedBy.length, "Blocked needs blockedBy codes");
+      need(v.status !== "Removed" || v.reason.trim(), "Removed needs a reason");
+      need(v.status !== "Removed" || ((x.codeScore === null || x.codeScore === undefined) && v.codeChecked === "" && v.codeNote === ""), "Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\"");
+      v.replaces.forEach((c) => { need(ONE.test(c), "replaces " + c + " is not a code like DEC-00012"); need(c !== v.code, "replaces itself"); });
+      v.blockedBy.forEach((c) => { need(ANY.test(c), "blockedBy " + c + " is not a code like DEC-00012 or QUE-00012"); need(c !== v.code, "blocks itself"); });
+    } else {
+      need(v.title.trim().endsWith("?"), "title of a question ends with ?");
+      need(v.status !== "Answered" || v.answer.trim(), "Answered needs an answer");
+      need(v.status !== "Answered" || v.decisions.length, "Answered needs decisions: the codes of the rows that the answer made");
+      need(v.status === "Answered" || (!v.answer && !v.decisions.length), v.status + " question has an answer or decisions: only an Answered question has them");
+      need(v.status !== "Dropped" || v.reason.trim(), "Dropped needs a reason");
+      need(v.status === "Dropped" || !v.reason, v.status + " question has a reason: only a Dropped question has one");
+      v.decisions.forEach((c) => need(ONE.test(c), "decisions " + c + " is not a code like DEC-00012"));
+    }
+    return out;
+  }
+
+  // The text with one item added at the end of its list (key), on one line as the other items. A file with no such list
+  // gets it before "rows". Of the lines there were, only the last item of the list changes: it gets a comma.
+  function addLine(text, key, item) {
+    const lines = text.split("\n"), cr = text.includes("\r\n") ? "\r" : "", json = JSON.stringify(item);
+    const keyAt = (k) => lines.findIndex((l) => l.trimStart().startsWith(JSON.stringify(k) + ":") || l.trimStart().startsWith(JSON.stringify(k) + " :"));
+    const at = keyAt(key);
+    if (at < 0) {
+      const r = keyAt("rows");
+      if (key === "rows" || r < 0) fail("The file has no \"rows\" list with one item on each line.");
+      const indent = lines[r].match(/^\s*/)[0];
+      lines.splice(r, 0, indent + JSON.stringify(key) + ": [" + cr, indent + "  " + json + cr, indent + "]," + cr);
+    } else if (/\[\s*\]\s*,?\s*$/.test(lines[at])) {
+      const indent = lines[at].match(/^\s*/)[0], comma = /,\s*$/.test(lines[at]) ? "," : "";
+      lines.splice(at, 1, indent + JSON.stringify(key) + ": [" + cr, indent + "  " + json + cr, indent + "]" + comma + cr);
+    } else {
+      if (!/\[\s*$/.test(lines[at])) fail("The \"" + key + "\" list is not one item on one line.");
+      let end = at + 1;
+      while (end < lines.length && !lines[end].trimStart().startsWith("]")) end++;
+      if (end === lines.length) fail("The \"" + key + "\" list has no end.");
+      let last = end - 1;
+      while (last > at && !lines[last].trim()) last--;
+      let indent = lines[at].match(/^\s*/)[0] + "  ";
+      if (last > at) {
+        const t = lines[last].replace(/\s+$/, "");
+        if (!t.endsWith(",")) lines[last] = t + "," + lines[last].slice(t.length);
+        indent = lines[last].match(/^\s*/)[0];
+      }
+      lines.splice(last + 1, 0, indent + json + cr);
+    }
+    const out = lines.join("\n");
+    parse(out);
+    return out;
+  }
+
+  function addItem(text, data, kind, item) {
+    if (data.rows.concat(data.questions).some((x) => isObj(x) && x.code === item.code)) fail(item.code + " is in this table already.");
+    const bad = itemFindings(item, kind, areaList(data));
+    if (bad.length) fail(item.code + ": " + bad.join("; ") + ".");
+    return addLine(text, kind === "row" ? "rows" : "questions", item);
+  }
+
+  // A new Undecided row. Each code it replaces is a row of this table that is not Removed.
+  function newRow(data, r, by, at) {
+    const replaces = codeList(r.replaces);
+    replaces.forEach((c) => {
+      if (!ONE.test(c)) fail("Replaces: " + c + " is not a code like DEC-00012.");
+      const t = find(data, c);
+      if (!t) fail(c + " is not a row of this table.");
+      if (t.status === "Removed") fail(c + " is Removed already.");
+    });
+    return { code: r.code, title: clean(r.title), description: clean(r.description), area: clean(r.area), topic: clean(r.topic), status: "Undecided", at, by: clean(by), replaces, blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "" };
+  }
+
+  // The writes of agents, on the text of the file, as setStatus: { text, changed: [codes] }; only the needed lines
+  // change. Throws, and changes nothing, when a rule forbids it. The caller gives each new code (nextCode).
+  // op: { code, area, topic, title, description, replaces, by, at }.
+  function addRow(text, op) {
+    const data = parse(text);
+    const item = newRow(data, op, op.by, op.at);
+    return { text: addItem(text, data, "row", item), changed: [item.code] };
+  }
+
+  // op: { code, area, topic, title, description, review, by, at }.
+  function ask(text, op) {
+    const data = parse(text);
+    const item = { code: op.code, title: clean(op.title), description: clean(op.description), area: clean(op.area), topic: clean(op.topic), status: "Open", at: op.at, by: clean(op.by), answer: "", decisions: [], reason: "", review: clean(op.review) };
+    return { text: addItem(text, data, "question", item), changed: [item.code] };
+  }
+
+  // op: { code, answer, rows: [{ code, title, description, area, topic, replaces }], by, at }. A row with no area and
+  // topic takes those of the question.
+  function answer(text, op) {
+    const data = parse(text);
+    const q = questionOf(data, op.code);
+    if (q.status !== "Open") fail(op.code + " is " + q.status + ". Only an Open question takes an answer; a question that comes back is a new question.");
+    const said = clean(op.answer);
+    if (!said) fail("An answer needs the answer text.");
+    const rows = Array.isArray(op.rows) ? op.rows : [];
+    if (!rows.length) fail("An answer needs one or more rows: each one a fact that the answer gives.");
+    let out = text;
+    rows.forEach((r) => {
+      const d = parse(out);
+      out = addItem(out, d, "row", newRow(d, Object.assign({}, r, { area: clean(r.area) || q.area, topic: clean(r.topic) || (clean(r.area) ? "" : q.topic) }), op.by, op.at));
+    });
+    const codes = rows.map((r) => r.code);
+    return { text: change(out, [{ code: q.code, set: { status: "Answered", answer: said, decisions: codes, at: op.at, by: clean(op.by) } }]).text, changed: [q.code].concat(codes) };
+  }
+
+  // op: { code, reason, by, at }. Only an Open question drops.
+  function drop(text, op) {
+    const data = parse(text);
+    const q = questionOf(data, op.code);
+    if (q.status !== "Open") fail(op.code + " is " + q.status + ". Only an Open question drops.");
+    const reason = clean(op.reason);
+    if (!reason) fail("Dropped needs a reason.");
+    return change(text, [{ code: q.code, set: { status: "Dropped", reason, at: op.at, by: clean(op.by) } }]);
+  }
+
+  // The next free code of a sequence (prefix "DEC" or "QUE") over the tables of all games.
+  function nextCode(tables, prefix) {
+    let n = 0;
+    tables.forEach((d) => d.rows.concat(d.questions).forEach((x) => {
+      if (isObj(x) && typeof x.code === "string" && x.code.startsWith(prefix + "-")) n = Math.max(n, codeNum(x.code));
+    }));
+    return prefix + "-" + String(n + 1).padStart(5, "0");
+  }
+
+  // The findings of the decisions files of a repo. files: [{ path, text }]. Returns [{ path, code, text }] in the order
+  // of the files and their items; code is "file" for a finding of the whole file.
+  function check(files) {
+    const out = [];
+    const tables = [], rowsAt = new Map(), qsAt = new Map(), where = new Map();
+    files.forEach((f) => {
+      let raw;
+      try { raw = JSON.parse(f.text); parse(f.text); } catch (err) { out.push({ path: f.path, code: "file", text: "does not parse: " + err.message }); return; }
+      const keys = Object.keys(raw);
+      if (keys.includes("questions") && keys.includes("rows") && keys.indexOf("questions") > keys.indexOf("rows")) out.push({ path: f.path, code: "file", text: "\"questions\" comes before \"rows\"" });
+      const data = parse(f.text);
+      const onLine = new Map();
+      f.text.split("\n").forEach((l) => {
+        const t = l.trim().replace(/,$/, "");
+        if (!t.startsWith("{")) return;
+        let o;
+        try { o = JSON.parse(t); } catch (e) { return; }
+        if (isObj(o) && typeof o.code === "string") onLine.set(o.code, (onLine.get(o.code) || 0) + 1);
+      });
+      const items = data.questions.map((x, i) => ({ x, kind: "question", label: "question " + (i + 1) }))
+        .concat(data.rows.map((x, i) => ({ x, kind: "row", label: "row " + (i + 1) })));
+      items.forEach((it) => {
+        it.code = isObj(it.x) && typeof it.x.code === "string" ? it.x.code : null;
+        if (!it.code) return;
+        if (!where.has(it.code)) where.set(it.code, []);
+        where.get(it.code).push(f.path);
+        const into = it.kind === "row" ? rowsAt : qsAt;
+        if (!into.has(it.code)) into.set(it.code, true);
+      });
+      tables.push({ path: f.path, data, onLine, items });
+    });
+    const exists = (c) => (ONE.test(c) ? rowsAt.has(c) : qsAt.has(c));
+    tables.forEach((t) => {
+      const areas = areaList(t.data);
+      const rowHere = (c) => t.data.rows.find((r) => isObj(r) && r.code === c) || null;
+      t.items.forEach((it) => {
+        const say = (text) => out.push({ path: t.path, code: it.code || it.label, text });
+        if (!isObj(it.x)) { say("is not a JSON object"); return; }
+        if (it.code && !t.onLine.get(it.code)) say("is not one object on one line");
+        itemFindings(it.x, it.kind, areas).forEach(say);
+        if (it.code) {
+          const paths = where.get(it.code), here = paths.filter((p) => p === t.path).length;
+          const other = [...new Set(paths.filter((p) => p !== t.path))];
+          if (here > 1) say("the code is in this file " + here + " times");
+          if (other.length) say("the code is also in " + other.join(", "));
+        }
+        const v = it.kind === "row" ? view(it.x) : questionView(it.x);
+        if (it.kind === "row") {
+          v.replaces.filter((c) => ONE.test(c) && !rowHere(c)).forEach((c) => say("replaces " + c + ": no row of this file has that code"));
+          v.blockedBy.filter((c) => ANY.test(c) && !exists(c)).forEach((c) => say("blockedBy " + c + ": no table has that code"));
+          if (v.status === "Decided") v.replaces.forEach((c) => {
+            const r = rowHere(c);
+            if (r && r.status !== "Removed") say("is Decided and replaces " + c + ", but " + c + " is " + r.status + ": set " + c + " Removed with the reason \"replaced by " + v.code + "\"");
+          });
+        } else {
+          v.decisions.filter((c) => ONE.test(c) && !exists(c)).forEach((c) => say("decisions " + c + ": no table has that code"));
+        }
+        const m = /^(?:replaced by (DEC-\d{5})|moved to (QUE-\d{5}))/.exec(v.reason);
+        if (m && !exists(m[1] || m[2])) say("the reason names " + (m[1] || m[2]) + ": no table has that code");
+      });
+    });
+    return out;
+  }
+
+  // A Removed row with the reason "replaced by DEC-NNNNN" resolves to that row, along the chain.
+  function resolve(rows, code) {
+    const seen = new Set([code]);
+    let c = code;
+    for (;;) {
+      const r = rows.get(c);
+      const m = r && r.status === "Removed" && /^replaced by (DEC-\d{5})/.exec(r.reason);
+      if (!m || seen.has(m[1]) || !rows.has(m[1])) return c;
+      seen.add(m[1]);
+      c = m[1];
+    }
+  }
+
+  // Whether a code is ready, over the tables of all games: { code, ready, error, text }. error: the code is wrong or
+  // names nothing. A DEC- code is ready when its resolved row is Decided; a QUE- code when the question is settled:
+  // Answered, none of its resolved decisions is open, and one or more is Decided.
+  function ready(tables, code) {
+    const rows = new Map(), qs = new Map();
+    tables.forEach((d) => {
+      views(d).forEach((r) => { if (!rows.has(r.code)) rows.set(r.code, r); });
+      questions(d).forEach((q) => { if (!qs.has(q.code)) qs.set(q.code, q); });
+    });
+    const out = (ok, text, error) => ({ code, ready: ok, error: !!error, text });
+    const state = (r) => (r.status || "no status") + (r.status === "Removed" || r.status === "Dropped" ? ": " + r.reason : "");
+    if (ONE.test(code)) {
+      if (!rows.has(code)) return out(false, code + " is not a row of a decisions table", true);
+      const to = resolve(rows, code), r = rows.get(to);
+      if (to === code) return out(r.status === "Decided", code + " is " + state(r));
+      return r.status === "Decided" ? out(true, code + " is ready: replaced by " + to + " (Decided); read that row") : out(false, code + " is replaced by " + to + ", which is " + state(r));
+    }
+    if (!QUE.test(code)) return out(false, code + " is not a code like DEC-00012 or QUE-00012", true);
+    const q = qs.get(code);
+    if (!q) return out(false, code + " is not a question of a decisions table", true);
+    if (q.status !== "Answered") return out(false, code + " is " + state(q));
+    const made = [...new Set(q.decisions.map((c) => resolve(rows, c)))];
+    const open = made.filter((c) => !rows.has(c) || !["Decided", "Removed"].includes(rows.get(c).status));
+    if (open.length) return out(false, code + ": " + open.map((c) => c + (rows.has(c) ? " is " + (rows.get(c).status || "no status") : " is not a row")).join(", "));
+    if (!made.some((c) => rows.get(c).status === "Decided")) return out(false, code + ": no decision of its answer stays; ask again");
+    return out(true, code + " is settled");
+  }
+
+  // The codes of the "Blocked by:" line of an issue body: [] when it has none.
+  function blockedByCodes(body) {
+    const m = /^[ \t]*Blocked by:(.*)$/m.exec(String(body || ""));
+    return m ? [...new Set(m[1].split(",").map(clean).filter(Boolean))] : [];
+  }
+
   function sortRows(rows) {
     const rank = (s) => { const i = ORDER.indexOf(s); return i < 0 ? ORDER.length : i; };
     return rows.slice().sort((a, b) => rank(a.status) - rank(b.status) || codeNum(a.code) - codeNum(b.code) || a.code.localeCompare(b.code));
   }
-  function attention(rows) { return rows.filter((r) => ATTENTION.includes(r.status)).length; }
+  // Open questions first, then Answered, then Dropped; an unknown status last.
+  function sortQuestions(qs) {
+    const rank = (s) => { const i = Q_STATUSES.indexOf(s); return i < 0 ? Q_STATUSES.length : i; };
+    return qs.slice().sort((a, b) => rank(a.status) - rank(b.status) || codeNum(a.code) - codeNum(b.code) || a.code.localeCompare(b.code));
+  }
+  // Rows that are Undecided, Review or Blocked, and open questions.
+  function attention(rows, qs) { return rows.filter((r) => ATTENTION.includes(r.status)).length + (qs || []).filter((q) => q.status === "Open").length; }
 
   function sections(data) {
-    const areas = areaList(data), all = views(data);
+    const areas = areaList(data), all = views(data), qs = questions(data);
     const names = areas.map((a) => a.name);
-    all.forEach((r) => { if (!names.includes(r.area)) names.push(r.area); });
+    all.concat(qs).forEach((r) => { if (!names.includes(r.area)) names.push(r.area); });
     return names.map((name) => {
       const area = areas.find((a) => a.name === name);
       const known = area ? area.topics : [];
-      const rows = all.filter((r) => r.area === name);
+      const rows = all.filter((r) => r.area === name), asks = qs.filter((q) => q.area === name), both = rows.concat(asks);
       const topics = known.slice();
-      rows.forEach((r) => { if (r.topic && !topics.includes(r.topic)) topics.push(r.topic); });
-      if (rows.some((r) => !r.topic)) topics.push("");
+      both.forEach((r) => { if (r.topic && !topics.includes(r.topic)) topics.push(r.topic); });
+      if (both.some((r) => !r.topic)) topics.push("");
       return {
         area: name,
-        attention: attention(rows),
-        flat: !!area && !area.topics.length && rows.every((r) => !r.topic),
-        topics: topics.map((t) => ({ topic: t, rows: sortRows(rows.filter((r) => r.topic === t)) })).filter((g) => g.rows.length)
+        attention: attention(rows, asks),
+        flat: !!area && !area.topics.length && both.every((r) => !r.topic),
+        topics: topics.map((t) => ({ topic: t, questions: sortQuestions(asks.filter((q) => q.topic === t)), rows: sortRows(rows.filter((r) => r.topic === t)) }))
+          .filter((g) => g.rows.length || g.questions.length)
       };
     });
   }
 
-  // The rows that match a query, best first: exact code, code match, title starts with the query, every word in the title,
-  // every word in the title or the description. Digits or a (partial) code match the code only. Same class: the order of rows.
+  // The rows and questions that match a query, best first: exact code, code match, title starts with the query, every
+  // word in the title, every word in the title or the description. Digits or a (partial) code match the code only; with
+  // "dec" or "que" before the digits, only codes of that kind. Same class: the order of the list.
   function search(rows, query, limit) {
     const q = String(query || "").trim().toLowerCase();
     const max = limit === undefined ? rows.length : limit;
     if (!q) return rows.slice(0, max);
-    const code = /^(?:dec-?)?(\d+)$/.exec(q);
+    const code = /^(?:(dec|que)-?)?(\d+)$/.exec(q);
     const words = q.split(/\s+/);
     const rank = (r) => {
       if (code) {
-        if (codeNum(r.code) === Number(code[1])) return 0;
-        return r.code.slice(4).includes(code[1]) ? 1 : -1;
+        if (code[1] && !r.code.toLowerCase().startsWith(code[1])) return -1;
+        if (codeNum(r.code) === Number(code[2])) return 0;
+        return r.code.slice(4).includes(code[2]) ? 1 : -1;
       }
       const title = String(r.title || "").toLowerCase(), desc = String(r.description || "").toLowerCase();
       if (!words.every((w) => title.includes(w) || desc.includes(w))) return -1;
@@ -268,11 +568,16 @@
     return {
       replacedBy,
       blocks: all.filter((r) => r.blockedBy.includes(row.code)).map((r) => r.code),
-      proposed: all.filter((r) => r.replaces.includes(row.code) && r.status !== "Decided" && r.status !== "Removed").map((r) => r.code)
+      proposed: all.filter((r) => r.replaces.includes(row.code) && r.status !== "Decided" && r.status !== "Removed").map((r) => r.code),
+      from: questions(data).filter((q) => q.decisions.includes(row.code)).map((q) => q.code)
     };
   }
 
-  const api = { STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, unreadable, setStatus, setReplaces, targets, needs, sortRows, attention, sections, search, derived };
+  const api = {
+    STATUSES, Q_STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, readableQuestion, questions, unreadable,
+    setStatus, setReplaces, addRow, ask, answer, drop, nextCode, check, ready, blockedByCodes,
+    targets, needs, sortRows, sortQuestions, attention, sections, search, derived
+  };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Decisions = api;
 })(this);

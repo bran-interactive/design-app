@@ -63,7 +63,7 @@
         }
       });
       if (cfg.hash) window.addEventListener("load", () => { location.hash = cfg.hash; });
-      const colors = { "Undecided": "#3a3f46;color:#e8e6e1", "Need Decision": "#6b3410;color:#ffc08a", "Blocked": "#5a1414;color:#f6a5a5", "Review": "#1d3a5c;color:#a9d0fa", "Proposed": "#57490c;color:#f5e08a", "Decided": "#1c4a2e;color:#aee8c0", "Removed": "transparent;color:#8a9098;text-decoration:line-through", "unknown": "transparent;color:#9aa0a8;outline:1px dashed #9aa0a8" };
+      const colors = { "Undecided": "#3a3f46;color:#e8e6e1", "Blocked": "#5a1414;color:#f6a5a5", "Review": "#1d3a5c;color:#a9d0fa", "Decided": "#1c4a2e;color:#aee8c0", "Removed": "transparent;color:#8a9098;text-decoration:line-through", "Open": "#6b3410;color:#ffc08a", "Answered": "transparent;color:#aee8c0;outline:1px solid #2f6b47", "Dropped": "transparent;color:#8a9098;text-decoration:line-through", "unknown": "transparent;color:#9aa0a8;outline:1px dashed #9aa0a8" };
       const paint = () => {
         document.querySelectorAll("span.dec").forEach((el) => {
           const d = cfg.decs[el.textContent.trim()];

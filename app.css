@@ -85,12 +85,13 @@ button.allfolds { font-size: 16px; }
 .chip, .dec-chip { border-radius: 10px; border: 1px solid transparent; white-space: nowrap; }
 .chip { font-size: 13px; padding: 2px 10px; }
 .st-undecided { background: #3a3f46; color: #e8e6e1; }
-.st-need-decision { background: #6b3410; color: #ffc08a; }
 .st-blocked { background: #5a1414; color: #f6a5a5; }
 .st-review { background: #1d3a5c; color: #a9d0fa; }
-.st-proposed { background: #57490c; color: #f5e08a; }
 .st-decided { background: #1c4a2e; color: #aee8c0; }
 .st-removed { background: transparent; color: #8a9098; text-decoration: line-through; border-color: #4a4f56; }
+.st-open { background: #6b3410; color: #ffc08a; }
+.st-answered { background: transparent; color: #aee8c0; border-color: #2f6b47; }
+.st-dropped { background: transparent; color: #8a9098; text-decoration: line-through; border-color: #4a4f56; }
 button.chip:disabled { opacity: 1; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chips .chip.on { outline: 2px solid #6aa7e0; outline-offset: 1px; }
@@ -151,6 +152,11 @@ a.dec-chip, span.dec-chip { padding: 0 6px; border-radius: 4px; font-size: .9em;
 .dec-table .c-links, .dec-table .c-state, .dec-table .c-cited { font-size: 13px; }
 .dec-table tr[data-status="Removed"] .c-main { color: var(--muted); }
 .dec-table tr[data-status="Removed"] .c-main b { text-decoration: line-through; }
+.dec-table tr.que[data-status="Answered"] .c-main, .dec-table tr.que[data-status="Dropped"] .c-main { color: var(--muted); }
+.dec-table tr.que[data-status="Dropped"] .c-main b { text-decoration: line-through; }
+.dec-table tr.que[data-status="Open"] .c-code { box-shadow: inset 2px 0 0 var(--warn); }
+.dec-table .settled { color: #aee8c0; }
+.dec-table [data-issues]:empty { display: none; }
 .dec-table tr.flash { animation: flash 2s ease-out; }
 @keyframes flash { 0%, 40% { background: #1d3a5c; } 100% { background: transparent; } }
 .decform label { display: block; margin-bottom: 10px; font-size: 14px; color: var(--muted); }
