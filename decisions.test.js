@@ -533,3 +533,18 @@ test("check: a missing field; the data of the old shape has the fields it lacks 
     "DEC-00001: has no codeScore", "DEC-00001: has no codeChecked", "DEC-00001: has no codeNote"
   ]);
 });
+
+test("check: each code of a moved to or replaced by reason exists, not only the first", () => {
+  const text = qfile([question("QUE-00001"), question("QUE-00002")], [
+    fact("DEC-00001", { status: "Removed", reason: "moved to QUE-00001, QUE-00002" }),
+    fact("DEC-00002", { status: "Removed", reason: "moved to QUE-00001, QUE-00097 and QUE-00098" }),
+    fact("DEC-00003", { status: "Removed", reason: "replaced by DEC-00004, DEC-00099" }),
+    fact("DEC-00004", { status: "Decided", replaces: ["DEC-00003"] }),
+    fact("DEC-00005", { status: "Removed", reason: "not needed: see DEC-00098" })
+  ]);
+  assert.deepEqual(findings([{ path: "g/decisions.json", text }]).map((l) => l.slice("g/decisions.json: ".length)), [
+    "DEC-00002: the reason names QUE-00097: no table has that code",
+    "DEC-00002: the reason names QUE-00098: no table has that code",
+    "DEC-00003: the reason names DEC-00099: no table has that code"
+  ]);
+});

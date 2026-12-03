@@ -449,8 +449,8 @@
         } else {
           v.decisions.filter((c) => ONE.test(c) && !exists(c)).forEach((c) => say("decisions " + c + ": no table has that code"));
         }
-        const m = /^(?:replaced by (DEC-\d{5})|moved to (QUE-\d{5}))/.exec(v.reason);
-        if (m && !exists(m[1] || m[2])) say("the reason names " + (m[1] || m[2]) + ": no table has that code");
+        const kind = /^replaced by DEC-/.test(v.reason) ? "DEC-" : /^moved to QUE-/.test(v.reason) ? "QUE-" : null;
+        if (kind) codesIn(v.reason).filter((c) => c.startsWith(kind) && !exists(c)).forEach((c) => say("the reason names " + c + ": no table has that code"));
       });
     });
     return out;

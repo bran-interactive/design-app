@@ -142,3 +142,21 @@ test("check: one failing case for each rule", () => {
     assert.ok(r.out.split(/\r?\n/).every((l) => /^(alpha|beta)\/decisions\.json: \S+: /.test(l)), rule + ": " + r.out);
   });
 });
+
+test("ask and add take --file: a text with \" and $ stays as it is; with --file the text flags are not allowed", () => {
+  const root = repo();
+  const q = path.join(root, "q.json"), r = path.join(root, "r.json");
+  fs.writeFileSync(q, JSON.stringify({ game: "alpha", area: "Area", topic: "Two", title: "Does the \"red\" door cost $5?", description: "Today: it costs $HOME \"coins\".", review: "pages/x.md" }));
+  fs.writeFileSync(r, JSON.stringify({ game: "alpha", area: "Area", topic: "One", title: "The \"red\" door costs $5", description: "Price: $5, the \"base\" price.", replaces: ["DEC-00002"] }));
+  assert.deepEqual(run(root, ["ask", "--file", q].concat(BY)).out, "QUE-00001");
+  assert.deepEqual(run(root, ["add", "--file", r].concat(BY)).out, "DEC-00006");
+  const t = read(root, "alpha");
+  assert.deepEqual([t.questions[0].title, t.questions[0].description, t.questions[0].review], ["Does the \"red\" door cost $5?", "Today: it costs $HOME \"coins\".", "pages/x.md"]);
+  assert.deepEqual([t.rows[2].title, t.rows[2].description, t.rows[2].topic, t.rows[2].replaces], ["The \"red\" door costs $5", "Price: $5, the \"base\" price.", "One", ["DEC-00002"]]);
+  assert.equal(run(root, ["check"]).code, 0);
+  const mixed = run(root, ["ask", "--file", q, "--title", "Why?"].concat(BY));
+  assert.deepEqual([mixed.code, /file only/.test(mixed.err)], [2, true]);
+  fs.writeFileSync(q, JSON.stringify({ game: "alpha", area: "Area", topic: "One" }));
+  assert.match(run(root, ["ask", "--file", q].concat(BY)).err, /needs "title"/);
+  assert.equal(run(root, ["add", "--file", path.join(root, "none.json")].concat(BY)).code, 2);
+});

@@ -8,13 +8,18 @@ const D = require("./decisions.js");
 const HELP = `Usage: node table.js <command> [options] [--repo <path>]
 The repo: the design repo with <game>/decisions.json (default: the current folder). Text with spaces goes in quotes.
 No option takes an empty value: leave out --topic for an area with no topics.
+A text with " or $ goes through --file (ask, add, answer): a JSON file with the same keys as the flags; --by stays a flag.
 
 check    Check each */decisions.json against the rules. Exit 0 clean, 1 findings.
          node table.js check
 ask      Add an Open question. Prints its code.
          node table.js ask --game <game> --area "Area" --topic "Topic" --title "Which X does Y have?" --description "Option A: ... Option B: ..." [--review <link>] --by "agent for <handle>"
+         node table.js ask --file question.json --by "agent for <handle>"
+           question.json: {"game": "...", "area": "...", "topic": "...", "title": "...?", "description": "...", "review": "..."}
 add      Add an Undecided row. Prints its code.
          node table.js add --game <game> --area "Area" --topic "Topic" --title "X has Y" --description "..." [--replaces DEC-00001,DEC-00002] --by "agent for <handle>"
+         node table.js add --file row.json --by "agent for <handle>"
+           row.json: {"game": "...", "area": "...", "topic": "...", "title": "...", "description": "...", "replaces": ["DEC-00001"]}
 answer   Answer an Open question with one or more new Undecided rows. Prints the new codes.
          node table.js answer QUE-00012 --answer "Y" --title "X has Y" --description "..." [--area "Area"] [--topic "Topic"] [--replaces DEC-00001] --by "<handle>"
          node table.js answer QUE-00012 --file answer.json --by "<handle>"
@@ -55,8 +60,21 @@ function take(a, allowed) {
   Object.keys(a.flags).forEach((k) => { if (!allowed.includes(k) && k !== "repo") throw usage("--" + k + " is not an option of this command."); });
 }
 function must(a, name) {
-  if (!(name in a.flags) || !a.flags[name].trim()) throw usage("Give --" + name + " <value>.");
+  if (!(name in a.flags) || !a.flags[name].trim()) throw usage(a.file ? "--file " + a.file + " needs \"" + name + "\"." : "Give --" + name + " <value>.");
   return a.flags[name];
+}
+
+// The text options of ask or add: the flags, or with --file the keys of a JSON object (a list of codes as a list).
+function texts(a, keys) {
+  take(a, keys.concat(["file", "by"]));
+  if (!a.flags.file) return a;
+  if (keys.some((k) => k in a.flags)) throw usage("With --file, the text comes from the file only; --by stays a flag.");
+  let o;
+  try { o = JSON.parse(fs.readFileSync(a.flags.file, "utf8")); } catch (err) { throw usage("--file " + a.flags.file + " is not a JSON file that can be read: " + err.message + "."); }
+  if (!o || typeof o !== "object" || Array.isArray(o)) throw usage("--file needs a JSON object with the keys " + keys.join(", ") + ".");
+  const flags = {};
+  keys.forEach((k) => { if (o[k] !== undefined && o[k] !== null) flags[k] = Array.isArray(o[k]) ? o[k].join(",") : String(o[k]); });
+  return { flags, file: a.flags.file };
 }
 function codes(text) { return String(text || "").split(",").map((c) => c.trim()).filter(Boolean); }
 
@@ -107,17 +125,17 @@ const commands = {
   },
 
   ask(a) {
-    take(a, ["game", "area", "topic", "title", "description", "review", "by"]);
-    const repo = repoOf(a), f = gameFile(repo, must(a, "game"));
-    const res = write(f, (text) => D.ask(text, { code: D.nextCode(tables(repo), "QUE"), area: must(a, "area"), topic: a.flags.topic, title: must(a, "title"), description: must(a, "description"), review: a.flags.review, by: by(a), at: D.stamp() }));
+    const t = texts(a, ["game", "area", "topic", "title", "description", "review"]);
+    const repo = repoOf(a), f = gameFile(repo, must(t, "game"));
+    const res = write(f, (text) => D.ask(text, { code: D.nextCode(tables(repo), "QUE"), area: must(t, "area"), topic: t.flags.topic, title: must(t, "title"), description: must(t, "description"), review: t.flags.review, by: by(a), at: D.stamp() }));
     console.log(res.changed[0]);
     return 0;
   },
 
   add(a) {
-    take(a, ["game", "area", "topic", "title", "description", "replaces", "by"]);
-    const repo = repoOf(a), f = gameFile(repo, must(a, "game"));
-    const res = write(f, (text) => D.addRow(text, { code: D.nextCode(tables(repo), "DEC"), area: must(a, "area"), topic: a.flags.topic, title: must(a, "title"), description: must(a, "description"), replaces: codes(a.flags.replaces), by: by(a), at: D.stamp() }));
+    const t = texts(a, ["game", "area", "topic", "title", "description", "replaces"]);
+    const repo = repoOf(a), f = gameFile(repo, must(t, "game"));
+    const res = write(f, (text) => D.addRow(text, { code: D.nextCode(tables(repo), "DEC"), area: must(t, "area"), topic: t.flags.topic, title: must(t, "title"), description: must(t, "description"), replaces: codes(t.flags.replaces), by: by(a), at: D.stamp() }));
     console.log(res.changed[0]);
     return 0;
   },
