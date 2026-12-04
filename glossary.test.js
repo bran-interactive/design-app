@@ -61,6 +61,7 @@ test("parse: a definition with no trailing codes keeps a code inside its text", 
   assert.equal(term(n, "A").definition, "");
   assert.deepEqual(term(n, "A").codes, ["DEC-00001", "DEC-00002"]);
   assert.deepEqual(term(G.parse("## S\n\n**A**:\nxDEC-00001\n"), "A").codes, []);
+  assert.deepEqual(term(G.parse("## S\n\n**A**:\nA word. DEC-00001 QUE-00002\n"), "A").codes, ["DEC-00001", "QUE-00002"]);
 });
 
 test("odd input never throws and keeps the lines it does not understand", () => {

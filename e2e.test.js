@@ -160,3 +160,20 @@ test("ask and add take --file: a text with \" and $ stays as it is; with --file 
   assert.match(run(root, ["ask", "--file", q].concat(BY)).err, /needs "title"/);
   assert.equal(run(root, ["add", "--file", path.join(root, "none.json")].concat(BY)).code, 2);
 });
+
+test("check finds a glossary term or a state cell with no code, or with an unknown code", () => {
+  const root = repo();
+  fs.mkdirSync(path.join(root, "alpha", "workbench"));
+  fs.writeFileSync(path.join(root, "alpha", "workbench", "GLOSSARY.md"), "# A\n\n## Words\n\n**Box**:\nA thing.\n\n**Lid**:\nThe top. DEC-00001 QUE-00009\n");
+  fs.writeFileSync(path.join(root, "alpha", "workbench", "page.html"), "<table>\n<tr><td>A fact.</td><td class=\"state\"></td></tr>\n<tr><td>B</td><td class=\"state\"><span class=\"dec\">DEC-00002</span></td></tr>\n</table>\n");
+  let r = run(root, ["check"]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /alpha\/workbench\/GLOSSARY\.md:5: term Box: has no code/);
+  assert.match(r.out, /GLOSSARY\.md:8: term Lid: QUE-00009: no table has that code/);
+  assert.match(r.out, /alpha\/workbench\/page\.html:2: state: has no code/);
+  assert.doesNotMatch(r.out, /page\.html:3/);
+  fs.writeFileSync(path.join(root, "alpha", "workbench", "GLOSSARY.md"), "# A\n\n## Words\n\n**Box**:\nA thing. DEC-00002\n");
+  fs.writeFileSync(path.join(root, "alpha", "workbench", "page.html"), "<td class=\"state\"><span class=\"dec\">DEC-00005</span></td>\n");
+  r = run(root, ["check"]);
+  assert.equal(r.code, 0, r.out);
+});

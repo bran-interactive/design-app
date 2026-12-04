@@ -9,7 +9,7 @@
   const ITEM = /^- \*\*(.+?)\*\*: (.*)$/;
   const AVOID = /^_Avoid_: (.*)$/;
   const TODAY = /^_Today_: (.*)$/;
-  const CODES = /(^|\s+)(DEC-\d{5}(?:\s+DEC-\d{5})*)\s*$/;
+  const CODES = /(^|\s+)((?:DEC|QUE)-\d{5}(?:\s+(?:DEC|QUE)-\d{5})*)\s*$/;
 
   function blank(s) { return !s.trim(); }
 

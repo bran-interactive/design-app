@@ -10,7 +10,7 @@
   const MIME = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), path: null, cleanup: null, user: null, userReady: null, dec: { games: [], index: new Map() }, focus: null, redraw: null, frame: null };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), path: null, cleanup: null, user: null, userReady: null, dec: { games: [], index: new Map() }, focus: null, pin: null, redraw: null, frame: null };
   const citeCache = new Map();
   let FOLDS = null;
   // The service worker of the earlier version served the live pages: it and its cache go.
@@ -30,11 +30,15 @@
     return u.origin === "https://repo.invalid" ? decodeURIComponent(u.pathname.slice(1)) : null;
   }
   function isDecisions(p) { return /^[^/]+\/decisions\.json$/.test(p); }
+  // The questions page of a game: a view of its decisions.json, with no file of its own.
+  function isQuestions(p) { return /^[^/]+\/questions$/.test(p) && S.files.has(gameOf(p) + "/decisions.json"); }
+  function tableOf(p) { return isQuestions(p) ? gameOf(p) + "/decisions.json" : p; }
   function gameOf(p) { const i = p.indexOf("/"); return i < 0 ? "" : p.slice(0, i); }
   function capital(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
   function liveFoldersOf(paths) { return paths.filter((p) => kindOf(p) === "live").map(folderOf); }
   function kindOf(p) {
     if (isDecisions(p)) return "decisions";
+    if (isQuestions(p)) return "questions";
     if (name(p) === "index.html" && folderOf(p)) return "live";
     if (name(p) === "GLOSSARY.md") return "glossary";
     const e = ext(p);
@@ -97,14 +101,11 @@
     const index = new Map();
     games.forEach((g) => { if (g.data) Decisions.views(g.data).concat(Decisions.questions(g.data)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
     S.dec = { games, index };
-    document.querySelectorAll("#files [data-count]").forEach((el) => {
-      const g = games.find((x) => x.game === el.getAttribute("data-count"));
-      const n = g && g.data ? Decisions.attention(Decisions.views(g.data), Decisions.questions(g.data)) : 0;
+    // data-need: "all", "rows" or "questions", a colon, the game.
+    document.querySelectorAll("#files [data-need]").forEach((el) => {
+      const v = el.getAttribute("data-need"), k = v.slice(0, v.indexOf(":")), g = games.find((x) => x.game === v.slice(k.length + 1));
+      const n = g && g.data ? Decisions.attention(k === "questions" ? [] : Decisions.views(g.data), k === "rows" ? [] : Decisions.questions(g.data)) : 0;
       el.textContent = n ? String(n) : "";
-    });
-    document.querySelectorAll("#files [data-rows]").forEach((el) => {
-      const g = games.find((x) => x.game === el.getAttribute("data-rows"));
-      el.textContent = g && g.data ? String(Decisions.views(g.data).length) : "";
     });
   }
 
@@ -117,7 +118,7 @@
     const on = key in folds() ? folds()[key] : open;
     return "<details class=\"fold " + (cls || "") + "\" data-fold=\"" + esc(key) + "\"" + (on ? " open" : "") + "><summary>" + summary + "</summary><div class=\"fold-in\">" + inner + "</div></details>";
   }
-  function total(n, title) { return "<span class=\"total\"" + (title ? " title=\"" + esc(title) + "\"" : "") + ">" + n + "</span>"; }
+  function need(n) { return n ? "<span class=\"count\" title=\"Need action\">" + n + "</span>" : ""; }
   // The expand all / collapse all button of the folds in scope (a selector). The fold "games" stays open.
   function allButton(scope) { return "<button type=\"button\" class=\"allfolds\" data-all=\"" + esc(scope) + "\"></button>"; }
   function foldsIn(scope) { const el = $(scope); return el ? [...el.querySelectorAll("details.fold")].filter((d) => d.getAttribute("data-fold") !== "games") : []; }
@@ -146,7 +147,7 @@
     const live = (f, name) => {
       const inner = paths.filter((p) => p.startsWith(f) && p !== f + "index.html" && !glosses.includes(p));
       if (!inner.length) return link(f + "index.html", name);
-      return fold("w:" + f, link(f + "index.html", name, "livedoc") + total(inner.length + 1), inner.map((p) => link(p, p.slice(f.length))).join(""), false);
+      return fold("w:" + f, link(f + "index.html", name, "livedoc"), inner.map((p) => link(p, p.slice(f.length))).join(""), false);
     };
     const tree = (list, prefix) => {
       const files = [], dirs = new Map();
@@ -160,7 +161,7 @@
       let html = files.map((p) => link(p, name(p).replace(/\.(md|excalidraw)$/, ""))).join("");
       [...dirs.keys()].sort().forEach((d) => {
         const dir = d.slice(prefix.length).replace(/\/$/, "");
-        html += liveFolders.includes(d) ? live(d, dir) : fold("t:" + d, label(dir) + total(dirs.get(d).length), tree(dirs.get(d), d), false);
+        html += liveFolders.includes(d) ? live(d, dir) : fold("t:" + d, label(dir), tree(dirs.get(d), d), false);
       });
       return html;
     };
@@ -175,16 +176,20 @@
           else if (p.startsWith(base + "pages/") || (ext(p) === "md" && !p.slice(base.length).includes("/"))) pages.push(p);
           else other.push(p);
         });
-        const lives = liveFolders.filter((f) => f.startsWith(base));
-        const count = "<span class=\"count\" data-count=\"" + esc(g) + "\" title=\"Need attention\"></span>";
+        const protos = base + "prototypes/";
+        const lives = liveFolders.filter((f) => f.startsWith(base) && !f.startsWith(protos));
+        const prototypes = liveFolders.filter((f) => f.startsWith(protos));
+        const count = (k) => "<span class=\"count\" data-need=\"" + k + ":" + esc(g) + "\" title=\"Need action\"></span>";
         const gloss = glosses[games.indexOf(g)];
-        let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + "<span class=\"total\" data-rows=\"" + esc(g) + "\" title=\"Rows\"></span>" + count + "</div>";
+        let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + count("rows") + "</div>" +
+          "<div class=\"navrow\">" + link(base + "questions", "Questions") + count("questions") + "</div>";
         if (gloss) inner += link(gloss, "Glossary", "gloss");
         inner += lives.map((f) => live(f, capital(f.slice(base.length).replace(/\/$/, "")))).join("");
-        if (boards.length) inner += fold("b:" + g, label("Boards") + total(boards.length), tree(boards, base + "boards/"), false);
-        if (pages.length) inner += fold("p:" + g, label("Pages") + total(pages.length), pages.filter((p) => !p.startsWith(base + "pages/")).map((p) => link(p, name(p).replace(/\.md$/, ""))).join("") + tree(pages.filter((p) => p.startsWith(base + "pages/")), base + "pages/"), false);
-        if (other.length) inner += fold("o:" + g, label("Files") + total(other.length), tree(other, base), false);
-        return fold("g:" + g, label(capital(g)) + total(paths.filter((p) => p.startsWith(base)).length, "Files") + count, inner, false, "game");
+        if (prototypes.length) inner += fold("pr:" + g, label("Prototypes"), prototypes.map((f) => live(f, capital(f.slice(protos.length).replace(/\/$/, "").replace(/-/g, " ")))).join(""), false);
+        if (boards.length) inner += fold("b:" + g, label("Boards"), tree(boards, base + "boards/"), false);
+        if (pages.length) inner += fold("p:" + g, label("Pages"), pages.filter((p) => !p.startsWith(base + "pages/")).map((p) => link(p, name(p).replace(/\.md$/, ""))).join("") + tree(pages.filter((p) => p.startsWith(base + "pages/")), base + "pages/"), false);
+        if (other.length) inner += fold("o:" + g, label("Files"), tree(other, base), false);
+        return fold("g:" + g, label(capital(g)) + count("all"), inner, false, "game");
       }).join(""), true, "games");
     }
     html += tree(paths.filter((p) => !games.includes(gameOf(p))), "");
@@ -222,19 +227,20 @@
   async function open(p) {
     if (S.cleanup) { S.cleanup(); S.cleanup = null; }
     S.path = p;
+    S.pin = null;
     document.body.classList.remove("nav-open");
     $("#crumb").textContent = p;
     markCurrent();
     $("#tools").innerHTML = "";
     const main = $("#main");
-    if (!S.files.has(p)) {
+    if (!S.files.has(p) && !isQuestions(p)) {
       main.innerHTML = "<div class=\"empty\"><p>The file <code>" + esc(p) + "</code> is not in the repo.</p><p><a href=\"#/\">Go to the home page</a></p></div>";
       return;
     }
     main.innerHTML = "<div class=\"empty\">Loading...</div>";
     try {
       const k = kindOf(p);
-      if (k === "decisions") await viewDecisions(p, main);
+      if (k === "decisions" || k === "questions") await viewDecisions(p, main);
       else if (k === "live") await viewLive(p, main);
       else if (k === "page") await viewPage(p, main);
       else if (k === "glossary") await viewGlossary(p, main);
@@ -268,7 +274,14 @@
 
   function decHref(code) {
     const hit = S.dec.index.get(code);
-    return hit ? "#/" + hit.path + "@" + code : null;
+    return hit ? "#/" + (code.startsWith("QUE-") ? gameOf(hit.path) + "/questions" : hit.path) + "@" + code : null;
+  }
+  // Opens the row or question of a code. The same address again (no hashchange) shows the row again.
+  function goTo(code) {
+    const href = decHref(code);
+    if (!href) return;
+    if (decodeURIComponent(location.hash) === href) route();
+    else location.hash = href;
   }
 
   function decChips(into) {
@@ -391,23 +404,30 @@
     return map;
   }
 
-  function focusDecision(code) {
+  // The row of code, in the middle of the view. It stays there (S.pin) while late cells fill and change the heights
+  // of the rows above it, until the person scrolls. again: only the scroll.
+  function focusDecision(code, again) {
     const tr = code && document.getElementById("dec-" + code);
-    if (!tr) { if (code) toast(code + " is not in this table."); return; }
+    if (!tr) { if (code && !again) toast(code + " is not in this table."); return; }
     for (let el = tr.parentNode; el; el = el.parentNode) if (el.tagName === "DETAILS") el.open = true;
     tr.scrollIntoView({ block: "center" });
+    if (again) return;
+    S.pin = code;
     tr.classList.remove("flash");
     void tr.offsetWidth;
     tr.classList.add("flash");
   }
 
-  async function viewDecisions(p, main) {
+  // The decisions page (the rows of decisions.json) or the questions page of a game: view is its path.
+  async function viewDecisions(view, main) {
     await refreshDecisions();
-    if (S.path !== p) return;
+    if (S.path !== view) return;
+    const p = tableOf(view), asks = view !== p;
     const game = gameOf(p);
+    const heading = esc(capital(game)) + " " + (asks ? "questions" : "decisions");
     const g0 = S.dec.games.find((x) => x.path === p);
     if (!g0 || g0.error || !g0.data) {
-      main.innerHTML = "<div class=\"decs\"><div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2></div><p class=\"error\">" + (g0 && g0.error ? "This file could not be read: " + esc(g0.error) : "This file does not parse.") + "</p><p class=\"hint\">Open it again later, or open it on GitHub.</p></div>";
+      main.innerHTML = "<div class=\"decs\"><div class=\"dec-head\"><h2>" + heading + "</h2></div><p class=\"error\">" + (g0 && g0.error ? "This file could not be read: " + esc(g0.error) : "This file does not parse.") + "</p><p class=\"hint\">Open it again later, or open it on GitHub.</p></div>";
       setTools(p);
       return;
     }
@@ -479,44 +499,38 @@
         "<td class=\"c-status\"><span class=\"chip " + esc(Decisions.statusClass(q.status)) + "\">" + esc(q.status || "no status") + "</span></td>" +
         "<td class=\"c-when\">" + esc(q.at) + " <span class=\"hint\">" + esc(q.by) + "</span></td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(q.code) + "\"></div></td>" +
-        "<td class=\"c-state\"></td>" +
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(q.code) + "\"><span class=\"hint\">...</span></td></tr>";
     };
-    const thead = "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
-    const counts = (rows, qs) => total(rows.length + qs.length, "Rows and questions") + (Decisions.attention(rows, qs) ? "<span class=\"count\" title=\"Need attention\">" + Decisions.attention(rows, qs) + "</span>" : "");
-    // Open questions first, then the rows, then the Answered and Dropped questions.
-    const table = (tp) => "<table class=\"dec-table\">" + thead + "<tbody>" + tp.questions.filter((q) => q.status === "Open").map(questionHtml).join("") +
-      tp.rows.map(rowHtml).join("") + tp.questions.filter((q) => q.status !== "Open").map(questionHtml).join("") + "</tbody></table>";
-    const all = (s, k) => [].concat(...s.topics.map((tp) => tp[k]));
+    const thead = asks ? "<thead><tr><th>Code</th><th>Question</th><th>Status</th><th>Changed</th><th>Links</th><th>Cited in</th></tr></thead>"
+      : "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
+    const items = (tp) => (asks ? tp.questions : tp.rows);
+    const counts = (list) => need(asks ? Decisions.attention([], list) : Decisions.attention(list, []));
+    // Questions: Open first, then Answered and Dropped.
+    const table = (tp) => "<table class=\"dec-table" + (asks ? " qs" : "") + "\">" + thead + "<tbody>" + (asks ? tp.questions.map(questionHtml) : tp.rows.map(rowHtml)).join("") + "</tbody></table>";
+    const all = (s) => [].concat(...s.topics.map(items));
     const draw = (focus) => {
       const g = S.dec.games.find((x) => x.path === p);
       if (!g || !g.data) return;
       data = g.data;
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
-      const secs = Decisions.sections(data);
+      const secs = Decisions.sections(data).map((s) => Object.assign({}, s, { topics: s.topics.filter((tp) => items(tp).length) })).filter((s) => s.topics.length);
       const bad = Decisions.unreadable(data);
-      box.innerHTML = "<div class=\"dec-head\"><h2>" + esc(capital(game)) + "</h2>" + counts(Decisions.views(data), Decisions.questions(data)) +
+      box.innerHTML = "<div class=\"dec-head\"><h2>" + heading + "</h2>" + counts(asks ? Decisions.questions(data) : Decisions.views(data)) +
         (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") +
-        "<span class=\"grow\"></span>" + pickHtml("search") + allButton(".decs") + "</div>" +
+        "<span class=\"grow\"></span>" + allButton(".decs") + "</div>" +
         (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable items</span><span class=\"count\">" + bad.length + "</span>",
           bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable item</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
-          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts(all(s, "rows"), all(s, "questions")),
+          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts(all(s)),
           (s.flat ? s.topics.map(table).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
-            "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(tp.rows, tp.questions), table(tp), false, "dec-topic")).join("")) || "<p class=\"hint\">No rows.</p>",
-          false, "dec-area")).join("") : "<p class=\"empty\">No decisions yet.</p>");
-      const search = $("[data-pick=search]", box);
-      $("input", search).placeholder = "Search: code or words";
-      $("input", search).setAttribute("aria-label", "Search the decisions and questions");
-      wirePick(search, () => fileItems(p), [], (code) => { $("input", search).value = ""; $("input", search).blur(); S.focus = code; focusDecision(code); });
+            "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(items(tp)), table(tp), false, "dec-topic")).join("")),
+          false, "dec-area")).join("") : "<p class=\"empty\">" + (asks ? "No questions yet." : "No decisions yet.") + "</p>");
       syncAll();
       fillCites();
       fillIssues();
       if (focus) focusDecision(focus);
     };
     box.addEventListener("click", (e) => {
-      const a = e.target.closest("a.dec-link");
-      if (a && a.getAttribute("href") === location.hash) { e.preventDefault(); focusDecision(a.textContent); return; }
       const b = e.target.closest("[data-act=status]");
       if (!b) return;
       const row = Decisions.views(data).find((r) => r.code === b.closest("tr").getAttribute("data-code"));
@@ -525,15 +539,10 @@
     S.redraw = draw;
     S.cleanup = () => { S.redraw = null; closeMenu(); };
     draw(S.focus);
-    waiting(typeof g0.data.codeRepo === "string" ? g0.data.codeRepo : "").then((m) => { issues = m; if (S.redraw === draw) fillIssues(); });
-    citations().then((m) => {
-      cites = m;
-      if (S.redraw !== draw) return;
-      // The cited-in cells change the row heights: keep the row in view where it was (Safari has no scroll anchoring).
-      const tr = S.focus && document.getElementById("dec-" + S.focus), top = tr && tr.getBoundingClientRect().top;
-      fillCites();
-      if (tr && top >= main.getBoundingClientRect().top && top < main.getBoundingClientRect().bottom) main.scrollTop += tr.getBoundingClientRect().top - top;
-    });
+    // The late cells change the row heights: the pinned row goes back to the middle (Safari has no scroll anchoring).
+    const late = (fill) => { if (S.redraw !== draw) return; fill(); if (S.pin) focusDecision(S.pin, true); };
+    waiting(typeof g0.data.codeRepo === "string" ? g0.data.codeRepo : "").then((m) => { issues = m; late(fillIssues); });
+    citations().then((m) => { cites = m; late(fillCites); });
   }
 
   function pluralOf(s) { return /[^aeiou]y$/.test(s) ? s.slice(0, -1) + "ies" : /(s|x|sh|ch)$/.test(s) ? s + "es" : s + "s"; }
@@ -558,6 +567,9 @@
       [x.name, pluralOf(x.name.toLowerCase())].concat(x.also).forEach((f) => { if (!forms.has(f.toLowerCase())) forms.set(f.toLowerCase(), x); });
     }));
     const find = (w) => forms.get(w.toLowerCase()) || null;
+    // A term needs action until each of its codes is ready: a row Decided, a question settled.
+    const tables = S.dec.games.filter((g) => g.data).map((g) => g.data);
+    const open = (x) => !x.codes.length || x.codes.some((c) => !Decisions.ready(tables, c).ready);
     const cell = (cls, label, html) => "<td class=\"" + cls + "\"" + (label ? " data-label=\"" + label + "\"" : "") + ">" + html + "</td>";
     const termRow = (x) => "<tr data-at=\"" + x.line + "\">" + cell("g-term", "", esc(x.name)) + cell("g-def", "Definition", glossInline(x.definition, find)) +
       cell("g-avoid", "Avoid", glossInline(x.avoid, find)) + cell("g-today", "Today", glossInline(x.today, find)) + cell("g-state", "State", "<span class=\"g-codes\">" + esc(x.codes.join(" ")) + "</span>") + "</tr>";
@@ -579,7 +591,7 @@
     box.innerHTML = "<h1>" + esc(model.title ? model.title.text : name(p)) + "</h1>" +
       (model.intro ? "<p class=\"g-intro\">" + glossInline(model.intro.text, find) + "</p>" : "") +
       model.raw.map((r) => "<p class=\"g-raw\">" + esc(r.text) + "</p>").join("") +
-      model.sections.map((s) => "<section><h2>" + esc(s.title) + " " + total(s.kind === "list" ? s.items.length : s.terms.length) + "</h2>" + partsHtml(s.parts) + "</section>").join("");
+      model.sections.map((s) => "<section><h2>" + esc(s.title) + " " + need(s.terms.filter(open).length) + "</h2>" + partsHtml(s.parts) + "</section>").join("");
     decChips(box);
     setTools(p);
     let tip = null;
@@ -699,7 +711,6 @@
   function pickHome(list) { return list.closest(".popmenu") || list.parentNode; }
 
   function fileRows(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.data) : []; }
-  function fileItems(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.data).concat(Decisions.questions(g.data)) : []; }
   function allRows() { return [...S.dec.index.values()].map((h) => h.row); }
 
   // A decision picker: the chosen codes (el.codes) as chips with a ×, and an input that searches rows().
@@ -865,8 +876,7 @@
   window.addEventListener("message", (e) => {
     const code = e.data && e.data.dec;
     if (typeof code !== "string" || !/^(?:DEC|QUE)-\d{5}$/.test(code) || !fromFrame(e.source)) return;
-    const href = decHref(code);
-    if (href) location.hash = href;
+    goTo(code);
   });
 
   function loadScript(src) {
@@ -977,14 +987,14 @@
       const head = await S.gh.head();
       if (head.commit === S.head.commit) return;
       const p = S.path;
-      const before = p ? (S.files.get(p) || {}).sha : null;
+      const before = p ? (S.files.get(tableOf(p)) || {}).sha : null;
       const folder = p && kindOf(p) === "live" ? folderOf(p) : null;
       const shas = () => [...S.files].filter(([x]) => x.startsWith(folder)).map(([x, f]) => x + f.sha).join();
       const old = folder ? shas() : "";
       await loadTree(head);
       if (!p || S.path !== p || kindOf(p) === "board") return;
-      if ((S.files.get(p) || {}).sha === before && !(folder && old !== shas())) return;
-      if (kindOf(p) === "decisions" && S.redraw) { S.redraw(); return; }
+      if ((S.files.get(tableOf(p)) || {}).sha === before && !(folder && old !== shas())) return;
+      if ((kindOf(p) === "decisions" || kindOf(p) === "questions") && S.redraw) { S.redraw(); return; }
       toast("New saves came in. The view now shows them.");
       open(p);
     } catch (err) {
@@ -1042,6 +1052,10 @@
     route();
   }
 
+  // The search of the header: the rows and questions of each game, by code or words; a pick opens it.
+  const search = $("#search");
+  wirePick(search, allRows, [], (code) => { const input = $("input", search); input.value = ""; input.blur(); goTo(code); });
+
   function showLogin() {
     $("#app").hidden = true;
     $("#login").hidden = false;
@@ -1090,6 +1104,15 @@
     location.reload();
   });
   window.addEventListener("hashchange", route);
+  // A link to the row that the address already names gives no hashchange: show the row again.
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest && e.target.closest("a[href^=\"#/\"]");
+    if (!a || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || !a.getAttribute("href").includes("@")) return;
+    if (decodeURIComponent(location.hash) !== a.getAttribute("href")) return;
+    e.preventDefault();
+    route();
+  });
+  ["wheel", "touchstart", "mousedown", "keydown"].forEach((t) => $("#main").addEventListener(t, () => { S.pin = null; }, { passive: true }));
   window.addEventListener("focus", checkRemote);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) checkRemote(); });
   window.addEventListener("pagehide", () => { if (S.cleanup) S.cleanup(); });
