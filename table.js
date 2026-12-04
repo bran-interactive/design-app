@@ -4,13 +4,15 @@ const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const D = require("./decisions.js");
+const G = require("./glossary.js");
 
 const HELP = `Usage: node table.js <command> [options] [--repo <path>]
 The repo: the design repo with <game>/decisions.json (default: the current folder). Text with spaces goes in quotes.
 No option takes an empty value: leave out --topic for an area with no topics.
 A text with " or $ goes through --file (ask, add, answer): a JSON file with the same keys as the flags; --by stays a flag.
 
-check    Check each */decisions.json against the rules. Exit 0 clean, 1 findings.
+check    Check each */decisions.json against the rules, and that each glossary term and each state cell
+         (<td class="state">) of a game has known codes. Exit 0 clean, 1 findings.
          node table.js check
 ask      Add an Open question. Prints its code.
          node table.js ask --game <game> --area "Area" --topic "Topic" --title "Which X does Y have?" --description "Option A: ... Option B: ..." [--review <link>] --by "agent for <handle>"
@@ -113,11 +115,35 @@ function write(f, run) {
 
 function by(a) { return must(a, "by").trim(); }
 
+// The files of a game folder, as paths from the repo root; no folder whose name starts with ".".
+function filesOf(root, dir) {
+  return fs.readdirSync(path.join(root, dir), { withFileTypes: true }).filter((d) => !d.name.startsWith("."))
+    .flatMap((d) => (d.isDirectory() ? filesOf(root, dir + "/" + d.name) : [dir + "/" + d.name]));
+}
+
+// Each term of a GLOSSARY.md and each state cell (<td class="state">) of an HTML page holds one or more codes, and each
+// code is in a table.
+function pageFindings(repo) {
+  const known = new Set(), out = [];
+  repo.files.forEach((f) => { try { const d = D.parse(f.text); d.rows.concat(d.questions).forEach((x) => { if (x && typeof x.code === "string") known.add(x.code); }); } catch (e) { /* check reports it */ } });
+  const codes = (at, what, list) => {
+    if (!list.length) out.push({ path: at, code: what, text: "has no code: give it a row or a question" });
+    list.filter((c) => !known.has(c)).forEach((c) => out.push({ path: at, code: what, text: c + ": no table has that code" }));
+  };
+  repo.files.forEach((f) => filesOf(repo.root, f.game).sort().forEach((p) => {
+    const text = path.basename(p) === "GLOSSARY.md" || p.endsWith(".html") ? fs.readFileSync(path.join(repo.root, p), "utf8") : null;
+    if (text === null) return;
+    if (p.endsWith(".md")) G.parse(text).sections.forEach((s) => s.terms.forEach((t) => codes(p + ":" + (t.line + 1), "term " + t.name, t.codes)));
+    else for (const m of text.matchAll(/<td\b[^>]*\bclass="(?:[^"]*\s)?state(?:\s[^"]*)?"[^>]*>([\s\S]*?)<\/td>/g)) codes(p + ":" + text.slice(0, m.index).split("\n").length, "state", D.codesIn(m[1]));
+  }));
+  return out;
+}
+
 const commands = {
   check(a) {
     take(a, []);
     const repo = repoOf(a);
-    const found = D.check(repo.files.map((f) => ({ path: f.path, text: f.text })));
+    const found = D.check(repo.files.map((f) => ({ path: f.path, text: f.text }))).concat(pageFindings(repo));
     found.forEach((x) => console.log(x.path + ": " + x.code + ": " + x.text));
     if (found.length) return 1;
     console.log("No findings in " + repo.files.map((f) => f.path).join(", ") + ".");
