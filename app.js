@@ -103,7 +103,11 @@
       // No archive file: an empty archive. An archive that cannot be read or parsed: the Archive page shows the error.
       try { if (S.files.has(ap)) archive = Decisions.parse(await textOf(ap)); } catch (err) { archiveError = err.message; }
       const all = data ? Object.assign({}, data, { rows: data.rows.concat(archive.rows), questions: data.questions.concat(archive.questions) }) : null;
-      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, error });
+      // The values of values.js that rows name in braces.
+      const vp = gameOf(p) + "/workbench/values.js";
+      let values = new Map();
+      try { if (S.files.has(vp)) values = Decisions.values(await textOf(vp)); } catch (err) { /* no values: each name shows as unknown */ }
+      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, values, error });
     }
     const index = new Map();
     const put = (d, g, path) => Decisions.views(d).concat(Decisions.questions(d)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path, row: r }); });
@@ -466,7 +470,14 @@
     const tools = setTools(mode === "archive" ? view : p, asks ? "<button type=\"button\" class=\"ghost\" data-act=\"clear-answers\">Clear answers</button><button type=\"button\" data-act=\"copy-prompt\" title=\"A prompt for an agent with each answer you wrote\"></button>" : "");
     main.innerHTML = "<div class=\"decs\"></div>";
     const box = $(".decs", main);
-    let data = null, all = null, cites = null, repo = "", issues = null;
+    let data = null, all = null, cites = null, repo = "", issues = null, vals = new Map();
+    // A {name} of values.js in a row: its value now; label, unit, formula and name on hover. A formula shows its name.
+    const withValues = (html) => html.replace(/\{([A-Za-z][\w.]*)\}/g, (m, n) => {
+      const v = vals.get(n);
+      if (!v) return "<span class=\"val unknown\" title=\"No value of values.js has this name\">" + esc(m) + "</span>";
+      const tip = [v.label, v.unit, v.formula, "values.js: " + n].filter((x) => typeof x === "string" && x).join(" · ");
+      return "<span class=\"val\" title=\"" + esc(tip) + "\">" + esc(v.value !== undefined ? String(v.value) : n) + "</span>";
+    });
     // The Open questions of this page with a written answer.
     const written = () => { const a = answers(); return Decisions.questions(data).filter((q) => q.status === "Open" && (a[q.code] || "").trim()).map((q) => Object.assign({}, q, { text: a[q.code] })); };
     const syncCopy = () => {
@@ -540,7 +551,7 @@
       if (der.proposed.length) links.push("Replacement proposed: " + codes(der.proposed));
       return "<tr id=\"dec-" + esc(r.code) + "\" data-code=\"" + esc(r.code) + "\" data-status=\"" + esc(r.status) + "\">" +
         "<td class=\"c-code\">" + decLink(r.code) + "</td>" +
-        "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + "</td>" +
+        "<td class=\"c-main\"><b>" + withValues(esc(r.title)) + "</b>" + (r.description ? "<div class=\"desc\">" + withValues(decText(r.description)) + "</div>" : "") + "</td>" +
         "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (r.status === "Removed" ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
         "<td class=\"c-when\">" + esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span></td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(r.code) + "\"></div></td>" +
@@ -584,6 +595,7 @@
       if (!g || !g.data) return;
       data = g.data;
       all = g.all;
+      vals = g.values;
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
       const shown = mode === "archive" ? Object.assign({}, data, { rows: g.archive.rows, questions: g.archive.questions }) : data;
       const secs = Decisions.sections(shown).map((s) => Object.assign({}, s, { topics: s.topics.filter((tp) => items(tp).length) })).filter((s) => s.topics.length);

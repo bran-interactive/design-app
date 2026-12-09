@@ -143,6 +143,24 @@ test("archive moves the final items of each game; check finds one left behind, a
   assert.match(run(root, ["check"]).out, /beta\/archive\.json: DEC-00009: is Undecided: an archive holds only final items/);
 });
 
+test("a new row has no number: add and answer refuse a digit; check finds a value name that values.js does not have", () => {
+  const root = repo();
+  const add = (title, description) => run(root, ["add", "--game", "alpha", "--area", "Area", "--topic", "One", "--title", title, "--description", description].concat(BY));
+  assert.match(add("A run has 5 stages", "Each run has stages.").err, /A row has no number: name its value of values\.js in braces/);
+  assert.match(add("A run has stages", "It takes about 20 minutes.").err, /A row has no number/);
+  assert.equal(run(root, ["ask", "--game", "alpha", "--area", "Area", "--topic", "One", "--title", "How many stages?", "--description", "Option A: 5. Option B: 7."].concat(BY)).out, "QUE-00001");
+  assert.match(run(root, ["answer", "QUE-00001", "--answer", "5", "--title", "A run has 5 stages", "--description", "Each run."].concat(BY)).err, /A row has no number/);
+  assert.equal(add("A run has {runStages} stages", "Each run has {runStages} stages, after DEC-00001.").out, "DEC-00006");
+  // No values.js: the name is unknown. A values.js without it: still unknown. With it: clean.
+  assert.match(run(root, ["check"]).out, /alpha\/decisions\.json: DEC-00006: names the value \{runStages\}: no value of alpha\/workbench\/values\.js has that name/);
+  fs.mkdirSync(path.join(root, "alpha", "workbench"));
+  const values = (names) => fs.writeFileSync(path.join(root, "alpha", "workbench", "values.js"), "window.WORKBENCH_VALUES = [\n" + names.map((n) => "  " + JSON.stringify({ name: n, kind: "number", value: 5 })).join(",\n") + "\n];\n");
+  values(["runMinutes"]);
+  assert.equal(run(root, ["check"]).code, 1);
+  values(["runMinutes", "runStages"]);
+  assert.equal(run(root, ["check"]).code, 0, run(root, ["check"]).out);
+});
+
 test("check: one failing case for each rule", () => {
   const cases = [
     ["the file parses", "{\"rows\": [", /file: does not parse/],
@@ -175,12 +193,14 @@ test("ask and add take --file: a text with \" and $ stays as it is; with --file 
   const root = repo();
   const q = path.join(root, "q.json"), r = path.join(root, "r.json");
   fs.writeFileSync(q, JSON.stringify({ game: "alpha", area: "Area", topic: "Two", title: "Does the \"red\" door cost $5?", description: "Today: it costs $HOME \"coins\".", review: "pages/x.md" }));
-  fs.writeFileSync(r, JSON.stringify({ game: "alpha", area: "Area", topic: "One", title: "The \"red\" door costs $5", description: "Price: $5, the \"base\" price.", replaces: ["DEC-00002"] }));
+  fs.writeFileSync(r, JSON.stringify({ game: "alpha", area: "Area", topic: "One", title: "The \"red\" door costs {doorPrice} $", description: "Price: {doorPrice} $, the \"base\" price.", replaces: ["DEC-00002"] }));
   assert.deepEqual(run(root, ["ask", "--file", q].concat(BY)).out, "QUE-00001");
   assert.deepEqual(run(root, ["add", "--file", r].concat(BY)).out, "DEC-00006");
+  fs.mkdirSync(path.join(root, "alpha", "workbench"));
+  fs.writeFileSync(path.join(root, "alpha", "workbench", "values.js"), "window.WORKBENCH_VALUES = [\n  {\"name\":\"doorPrice\",\"kind\":\"number\",\"value\":5}\n];\n");
   const t = read(root, "alpha");
   assert.deepEqual([t.questions[0].title, t.questions[0].description, t.questions[0].review], ["Does the \"red\" door cost $5?", "Today: it costs $HOME \"coins\".", "pages/x.md"]);
-  assert.deepEqual([t.rows[2].title, t.rows[2].description, t.rows[2].topic, t.rows[2].replaces], ["The \"red\" door costs $5", "Price: $5, the \"base\" price.", "One", ["DEC-00002"]]);
+  assert.deepEqual([t.rows[2].title, t.rows[2].description, t.rows[2].topic, t.rows[2].replaces], ["The \"red\" door costs {doorPrice} $", "Price: {doorPrice} $, the \"base\" price.", "One", ["DEC-00002"]]);
   assert.equal(run(root, ["check"]).code, 0);
   const mixed = run(root, ["ask", "--file", q, "--title", "Why?"].concat(BY));
   assert.deepEqual([mixed.code, /file only/.test(mixed.err)], [2, true]);

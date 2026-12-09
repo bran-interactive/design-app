@@ -151,6 +151,8 @@ a.dec-chip, span.dec-chip { padding: 0 6px; border-radius: 4px; font-size: .9em;
 .dec-table .desc { white-space: pre-wrap; color: #c9c7c2; margin-top: 2px; }
 .dec-table textarea.answer { display: block; width: 100%; margin-top: 6px; font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); resize: vertical; }
 .dec-table textarea.answer:focus { outline: 2px solid transparent; border-color: var(--accent); }
+.dec-table .val { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--accent); border-bottom: 1px dotted var(--accent); cursor: help; }
+.dec-table .val.unknown { color: var(--warn); border-bottom-color: var(--warn); }
 .dec-table .code-files { font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
 .dec-table .c-when { font-size: 13px; }
 .dec-table .c-links, .dec-table .c-state, .dec-table .c-cited { font-size: 13px; }
