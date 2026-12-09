@@ -597,3 +597,10 @@ test("archive: moves each final item, line for line; an Answered question waits 
   // Nothing final: both texts stay.
   assert.deepEqual(D.archive(next.text, next.archive), { text: next.text, archive: next.archive, moved: [] });
 });
+
+test("archive: a blank line before the last item of a list; the item before it still loses its comma", () => {
+  const before = file([scored("DEC-00001"), scored("DEC-00002", { status: "Removed", reason: "old" })]).replace("},\n    {", "},\n\n    {");
+  const res = D.archive(before, "");
+  assert.deepEqual(res.moved, ["DEC-00002"]);
+  assert.deepEqual(D.parse(res.text).rows.map((r) => r.code), ["DEC-00001"]);
+});

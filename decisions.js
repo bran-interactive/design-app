@@ -419,10 +419,12 @@
     moved.forEach((code) => {
       const i = rowLine(lines, code);
       out = addLine(out, ONE.test(code) ? "rows" : "questions", lines[i].trim().replace(/,$/, ""));
-      // The last item of a list: the item before it loses its comma.
-      if (!/,\s*$/.test(lines[i]) && i > 0 && lines[i - 1].trim().startsWith("{")) {
-        const t = lines[i - 1].replace(/\s+$/, "");
-        if (t.endsWith(",")) lines[i - 1] = t.slice(0, -1) + lines[i - 1].slice(t.length);
+      // The last item of a list: the item before it (over blank lines) loses its comma.
+      let j = i - 1;
+      while (j >= 0 && !lines[j].trim()) j--;
+      if (!/,\s*$/.test(lines[i]) && j >= 0 && lines[j].trim().startsWith("{")) {
+        const t = lines[j].replace(/\s+$/, "");
+        if (t.endsWith(",")) lines[j] = t.slice(0, -1) + lines[j].slice(t.length);
       }
       lines.splice(i, 1);
     });

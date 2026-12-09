@@ -118,8 +118,9 @@ function fileOf(repo, code) {
 function write(f, run) {
   let res, moved;
   try { res = run(f.text); moved = D.archive(res.text, f.archive.text); } catch (err) { throw err instanceof Stop ? err : new Stop(err.message, 1); }
-  fs.writeFileSync(f.full, moved.text);
+  // The archive first: when its write fails, the decisions file stays as it was and no item is lost.
   if (moved.moved.length) fs.writeFileSync(f.archive.full, moved.archive);
+  fs.writeFileSync(f.full, moved.text);
   return Object.assign(res, { moved: moved.moved });
 }
 function saidMoved(res, f) { if (res.moved.length) console.log("Moved to " + f.archive.path + ": " + res.moved.join(", ")); }

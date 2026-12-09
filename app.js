@@ -96,13 +96,14 @@
   async function refreshDecisions() {
     const games = [];
     for (const p of [...S.files.keys()].filter(isDecisions).sort()) {
-      let data = null, error = null, text = null, archive = Decisions.parse("");
+      let data = null, error = null, text = null, archive = Decisions.parse(""), archiveError = null;
       const ap = gameOf(p) + "/archive.json";
       try { text = await textOf(p); } catch (err) { error = err.message; }
       try { data = text === null ? null : Decisions.parse(text); } catch (err) { data = null; }
-      try { if (S.files.has(ap)) archive = Decisions.parse(await textOf(ap)); } catch (err) { /* the archive does not parse: check reports it */ }
+      // No archive file: an empty archive. An archive that cannot be read or parsed: the Archive page shows the error.
+      try { if (S.files.has(ap)) archive = Decisions.parse(await textOf(ap)); } catch (err) { archiveError = err.message; }
       const all = data ? Object.assign({}, data, { rows: data.rows.concat(archive.rows), questions: data.questions.concat(archive.questions) }) : null;
-      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, all, error });
+      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, error });
     }
     const index = new Map();
     const put = (d, g, path) => Decisions.views(d).concat(Decisions.questions(d)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path, row: r }); });
@@ -428,8 +429,16 @@
 
   // The answers a person writes on the questions page, by code: on this device only, until they are copied and cleared.
   function answersKey() { return "design.answers." + C.repo; }
-  function answers() { try { return JSON.parse(localStorage.getItem(answersKey()) || "{}") || {}; } catch (e) { return {}; } }
-  function keepAnswers(a) { try { localStorage.setItem(answersKey(), JSON.stringify(a)); } catch (e) { /* private mode: the answers stay on the page */ } }
+  // ANSWERS: the answers in memory, the source of the prompt; storage keeps them only when it can.
+  let ANSWERS = null;
+  function answers() {
+    if (!ANSWERS) { try { ANSWERS = JSON.parse(localStorage.getItem(answersKey()) || "{}") || {}; } catch (e) { ANSWERS = {}; } }
+    return Object.assign({}, ANSWERS);
+  }
+  function keepAnswers(a) {
+    ANSWERS = Object.assign({}, a);
+    try { localStorage.setItem(answersKey(), JSON.stringify(a)); } catch (e) { toast("The answers are not saved on this device: copy the prompt before you close the page."); }
+  }
   // The prompt for an agent: each answered question with its link, and what to do with the answers.
   function answerPrompt(list, by) {
     const base = location.origin + location.pathname;
@@ -468,20 +477,20 @@
       $("[data-act=clear-answers]", tools).disabled = !n;
     };
     if (asks) {
-      tools.addEventListener("click", (e) => {
-        const b = e.target.closest("[data-act]");
-        if (!b) return;
+      // On the buttons, not on #tools: #tools stays from view to view, its buttons do not.
+      $("[data-act=copy-prompt]", tools).addEventListener("click", () => {
         const list = written();
-        if (b.getAttribute("data-act") === "copy-prompt") {
-          signer().then((by) => navigator.clipboard.writeText(answerPrompt(list, by)))
-            .then(() => toast("Copied a prompt with " + list.length + " answer" + (list.length > 1 ? "s" : "") + ". Paste it to an agent; then clear the answers."), (err) => toast("Copy failed: " + err.message));
-        } else if (b.getAttribute("data-act") === "clear-answers" && confirm("Clear the " + list.length + " answers of this page?")) {
-          const a = answers();
-          list.forEach((q) => { delete a[q.code]; });
-          keepAnswers(a);
-          box.querySelectorAll("textarea[data-answer]").forEach((t) => { t.value = ""; });
-          syncCopy();
-        }
+        signer().then((by) => navigator.clipboard.writeText(answerPrompt(list, by)))
+          .then(() => toast("Copied a prompt with " + list.length + " answer" + (list.length > 1 ? "s" : "") + ". Paste it to an agent; then clear the answers."), (err) => toast("Copy failed: " + err.message));
+      });
+      $("[data-act=clear-answers]", tools).addEventListener("click", () => {
+        const list = written();
+        if (!confirm("Clear the " + list.length + " answers of this page?")) return;
+        const a = answers();
+        list.forEach((q) => { delete a[q.code]; });
+        keepAnswers(a);
+        box.querySelectorAll("textarea[data-answer]").forEach((t) => { t.value = ""; });
+        syncCopy();
       });
       box.addEventListener("input", (e) => {
         const t = e.target.closest("textarea[data-answer]");
@@ -589,6 +598,7 @@
           (s.flat ? s.topics.map(table).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
             "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(items(tp)), table(tp), false, "dec-topic")).join("")),
           false, "dec-area")).join("") : "<p class=\"empty\">" + (asks ? "No questions yet." : mode === "archive" ? "Nothing in the archive yet." : "No decisions yet.") + "</p>");
+      if (g.archiveError) box.querySelector(".dec-head").insertAdjacentHTML("afterend", "<p class=\"error\">The archive could not be read: " + esc(g.archiveError) + ". Its codes are missing from links, search and readiness.</p>");
       syncAll();
       syncCopy();
       fillCites();
@@ -1054,14 +1064,16 @@
       const head = await S.gh.head();
       if (head.commit === S.head.commit) return;
       const p = S.path;
-      const before = p ? (S.files.get(tableOf(p)) || {}).sha : null;
+      // A table view: the decisions file and the archive of its game.
+      const sha = (x) => [tableOf(x)].concat(["decisions", "questions", "archive"].includes(kindOf(x)) ? [gameOf(x) + "/archive.json"] : []).map((f) => (S.files.get(f) || {}).sha).join();
+      const before = p ? sha(p) : null;
       const folder = p && kindOf(p) === "live" ? folderOf(p) : null;
       const shas = () => [...S.files].filter(([x]) => x.startsWith(folder)).map(([x, f]) => x + f.sha).join();
       const old = folder ? shas() : "";
       await loadTree(head);
       if (!p || S.path !== p || kindOf(p) === "board") return;
-      if ((S.files.get(tableOf(p)) || {}).sha === before && !(folder && old !== shas())) return;
-      if ((kindOf(p) === "decisions" || kindOf(p) === "questions") && S.redraw) { S.redraw(); return; }
+      if (sha(p) === before && !(folder && old !== shas())) return;
+      if (["decisions", "questions", "archive"].includes(kindOf(p)) && S.redraw) { S.redraw(); return; }
       toast("New saves came in. The view now shows them.");
       open(p);
     } catch (err) {
