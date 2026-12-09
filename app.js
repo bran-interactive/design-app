@@ -10,7 +10,7 @@
   const MIME = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), path: null, cleanup: null, user: null, userReady: null, dec: { games: [], index: new Map(), tables: [] }, focus: null, pin: null, redraw: null, frame: null };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), path: null, cleanup: null, user: null, userReady: null, dec: { games: [], index: new Map(), tables: [] }, focus: null, pin: null, redraw: null, frame: null, ops: [], saving: false };
   const citeCache = new Map();
   let FOLDS = null;
   // The service worker of the earlier version served the live pages: it and its cache go.
@@ -103,18 +103,56 @@
       // No archive file: an empty archive. An archive that cannot be read or parsed: the Archive page shows the error.
       try { if (S.files.has(ap)) archive = Decisions.parse(await textOf(ap)); } catch (err) { archiveError = err.message; }
       const all = data ? Object.assign({}, data, { rows: data.rows.concat(archive.rows), questions: data.questions.concat(archive.questions) }) : null;
-      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, error });
+      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, error, text, preview: data, allPreview: all, pending: new Set(), errors: [] });
     }
     const index = new Map();
     const put = (d, g, path) => Decisions.views(d).concat(Decisions.questions(d)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path, row: r }); });
     games.forEach((g) => { if (g.data) { put(g.data, g, g.path); put(g.archive, g, g.archivePath); } });
+    // The unsaved changes of a file on its text: the table shows them. An op that the text refuses stays, with its error.
+    games.forEach((g) => {
+      const mine = S.ops.filter((op) => op.path === g.path);
+      if (!g.data || !mine.length) return;
+      let t = g.text;
+      mine.forEach((op) => {
+        try {
+          const r = Decisions.applyOps(t, [op], S.user || "", Decisions.stamp(), (c) => index.has(c));
+          t = r.text;
+          r.changed.forEach((c) => g.pending.add(c));
+        } catch (err) { g.errors.push(Decisions.opLabel(op) + ": " + err.message); }
+      });
+      g.preview = Decisions.parse(t);
+      g.allPreview = Object.assign({}, g.preview, { rows: g.preview.rows.concat(g.archive.rows), questions: g.preview.questions.concat(g.archive.questions) });
+    });
     S.dec = { games, index, tables: [].concat(...games.filter((g) => g.data).map((g) => [g.data, g.archive])) };
+    updateSave();
     // data-need: "all", "rows" or "questions", a colon, the game.
     document.querySelectorAll("#files [data-need]").forEach((el) => {
       const v = el.getAttribute("data-need"), k = v.slice(0, v.indexOf(":")), g = games.find((x) => x.game === v.slice(k.length + 1));
       const n = g && g.data ? Decisions.attention(k === "questions" ? [] : Decisions.views(g.data), k === "rows" ? [] : Decisions.questions(g.data)) : 0;
       el.textContent = n ? String(n) : "";
     });
+  }
+
+  // The unsaved decision changes (S.ops) stay on this device until the person saves or discards them.
+  function opsKey() { return "design.ops." + C.repo + "@" + C.branch; }
+  function loadOps() {
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(opsKey()) || "[]"); } catch (e) { list = []; }
+    S.ops = Array.isArray(list) ? list.filter((o) => o && typeof o.path === "string" && typeof o.code === "string" && ("to" in o || Array.isArray(o.replaces))) : [];
+  }
+  function keepOps() {
+    if (!keep(opsKey(), JSON.stringify(S.ops))) toast("This device does not keep the unsaved decision changes: save them before you close the page.");
+  }
+  // The Save button shows on a table view, and on each view while changes wait.
+  function updateSave() {
+    const btn = $("#save"), n = S.ops.length;
+    const errs = [].concat(...S.dec.games.map((g) => g.errors));
+    btn.hidden = !n && !(S.path && ["decisions", "questions", "archive"].includes(kindOf(S.path)));
+    btn.disabled = !n || S.saving;
+    btn.textContent = S.saving ? "Saving..." : n ? "Save (" + n + ")" : "Saved";
+    btn.classList.toggle("dirty", n > 0);
+    btn.title = n ? "Unsaved decision changes:\n" + S.ops.map(Decisions.opLabel).join("\n") + (errs.length ? "\n\nThese cannot apply on the newest file:\n" + errs.join("\n") : "") : "No unsaved decision changes";
+    $("#discard").hidden = !n || S.saving;
   }
 
   function folds() {
@@ -152,10 +190,11 @@
     const link = (p, label, cls) => "<a href=\"#/" + esc(p) + "\" data-path=\"" + esc(p) + "\" class=\"" + (cls || "") + " k-" + kindOf(p) + "\" title=\"" + esc(p) + "\">" + esc(label) + "</a>";
     const label = (s) => "<span class=\"label\" title=\"" + esc(s) + "\">" + esc(s) + "</span>";
     // A live folder: its label opens the live view; inside, its other pages.
-    const live = (f, name) => {
+    // tag: html after the label (the tag of an archived prototype).
+    const live = (f, name, tag) => {
       const inner = paths.filter((p) => p.startsWith(f) && p !== f + "index.html" && !glosses.includes(p));
-      if (!inner.length) return link(f + "index.html", name);
-      return fold("w:" + f, link(f + "index.html", name, "livedoc"), inner.map((p) => link(p, p.slice(f.length))).join(""), false);
+      if (!inner.length) return tag ? "<div class=\"navrow\">" + link(f + "index.html", name) + tag + "</div>" : link(f + "index.html", name);
+      return fold("w:" + f, link(f + "index.html", name, "livedoc") + (tag || ""), inner.map((p) => link(p, p.slice(f.length))).join(""), false);
     };
     const tree = (list, prefix) => {
       const files = [], dirs = new Map();
@@ -186,7 +225,9 @@
         });
         const protos = base + "prototypes/";
         const lives = liveFolders.filter((f) => f.startsWith(base) && !f.startsWith(protos));
-        const prototypes = liveFolders.filter((f) => f.startsWith(protos));
+        const archived = liveFolders.filter((f) => f.startsWith(protos + "archived/"));
+        const prototypes = liveFolders.filter((f) => f.startsWith(protos) && !archived.includes(f));
+        const protoName = (f, from) => capital(f.slice(from.length).replace(/\/$/, "").replace(/-/g, " "));
         const count = (k) => "<span class=\"count\" data-need=\"" + k + ":" + esc(g) + "\" title=\"Need action\"></span>";
         const gloss = glosses[games.indexOf(g)];
         let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + count("rows") + "</div>" +
@@ -194,7 +235,9 @@
         if (S.files.has(base + "archive.json")) inner += link(base + "archive.json", "Archive");
         if (gloss) inner += link(gloss, "Glossary", "gloss");
         inner += lives.map((f) => live(f, capital(f.slice(base.length).replace(/\/$/, "")))).join("");
-        if (prototypes.length) inner += fold("pr:" + g, label("Prototypes"), prototypes.map((f) => live(f, capital(f.slice(protos.length).replace(/\/$/, "").replace(/-/g, " ")))).join(""), false);
+        // An archived prototype: its tag comes from the first line of its README.md (archivedOf).
+        const old = archived.length ? fold("pa:" + g, label("Archived"), archived.map((f) => live(f, protoName(f, protos + "archived/"), "<span class=\"ptag\" data-archived=\"" + esc(f) + "\"></span>")).join(""), false) : "";
+        if (prototypes.length || old) inner += fold("pr:" + g, label("Prototypes"), prototypes.map((f) => live(f, protoName(f, protos))).join("") + old, false);
         if (boards.length) inner += fold("b:" + g, label("Boards"), tree(boards, base + "boards/"), false);
         if (pages.length) inner += fold("p:" + g, label("Pages"), pages.filter((p) => !p.startsWith(base + "pages/")).map((p) => link(p, name(p).replace(/\.md$/, ""))).join("") + tree(pages.filter((p) => p.startsWith(base + "pages/")), base + "pages/"), false);
         if (other.length) inner += fold("o:" + g, label("Files"), tree(other, base), false);
@@ -203,9 +246,26 @@
     }
     html += tree(paths.filter((p) => !games.includes(gameOf(p))), "");
     $("#files").innerHTML = html;
+    document.querySelectorAll("#files [data-archived]").forEach((el) => {
+      archivedOf(el.getAttribute("data-archived")).then((a) => { if (a) { el.textContent = a.label; el.title = a.url; } }, () => {});
+    });
     refreshDecisions();
     markCurrent();
     syncAll();
+  }
+
+  // A path of a prototype that moved to prototypes/archived/: its new path. A link of an archived item does not change.
+  function archivedPath(p) {
+    const moved = p.replace(/\/prototypes\/(?!archived\/)/, "/prototypes/archived/");
+    return !S.files.has(p) && S.files.has(moved) ? moved : p;
+  }
+
+  // The label and the link of an archived prototype (folder): the first line of its README.md, "Implemented: <url>".
+  // Null when the folder is not archived or the line is absent.
+  async function archivedOf(folder) {
+    if (!/\/prototypes\/archived\/[^/]+\/$/.test(folder)) return null;
+    const m = /^(\w+): *(\S+)/.exec((await textOf(folder + "README.md")) || "");
+    return m ? { label: m[1].toLowerCase(), url: m[2] } : null;
   }
 
   // The link of the open file is marked, and the folds on its path open. A glossary: only its Glossary row.
@@ -235,11 +295,13 @@
 
   async function open(p) {
     if (S.cleanup) { S.cleanup(); S.cleanup = null; }
+    p = archivedPath(p);
     S.path = p;
     S.pin = null;
     document.body.classList.remove("nav-open");
     $("#crumb").textContent = p;
     markCurrent();
+    updateSave();
     $("#tools").innerHTML = "";
     const main = $("#main");
     if (!S.files.has(p) && !isQuestions(p)) {
@@ -364,7 +426,7 @@
 
   function reviewLink(v) {
     if (/^https?:\/\//i.test(v)) return "<a href=\"" + esc(v) + "\" target=\"_blank\" rel=\"noopener\">" + esc(v) + "</a>";
-    const p = v.replace(/^\/+/, "");
+    const p = archivedPath(v.replace(/^\/+/, ""));
     return S.files.has(p) ? "<a href=\"#/" + esc(p) + "\">" + esc(v) + "</a>" : decText(v);
   }
 
@@ -466,7 +528,7 @@
     const tools = setTools(mode === "archive" ? view : p, asks ? "<button type=\"button\" class=\"ghost\" data-act=\"clear-answers\">Clear answers</button><button type=\"button\" data-act=\"copy-prompt\" title=\"A prompt for an agent with each answer you wrote\"></button>" : "");
     main.innerHTML = "<div class=\"decs\"></div>";
     const box = $(".decs", main);
-    let data = null, all = null, cites = null, repo = "", issues = null;
+    let data = null, all = null, cites = null, repo = "", issues = null, pend = new Set();
     // The Open questions of this page with a written answer.
     const written = () => { const a = answers(); return Decisions.questions(data).filter((q) => q.status === "Open" && (a[q.code] || "").trim()).map((q) => Object.assign({}, q, { text: a[q.code] })); };
     const syncCopy = () => {
@@ -538,11 +600,12 @@
       if (der.replacedBy.length) links.push("Replaced by " + codes(der.replacedBy));
       if (der.blocks.length) links.push("Blocks " + codes(der.blocks));
       if (der.proposed.length) links.push("Replacement proposed: " + codes(der.proposed));
-      return "<tr id=\"dec-" + esc(r.code) + "\" data-code=\"" + esc(r.code) + "\" data-status=\"" + esc(r.status) + "\">" +
+      const unsaved = pend.has(r.code);
+      return "<tr id=\"dec-" + esc(r.code) + "\"" + (unsaved ? " class=\"pending\"" : "") + " data-code=\"" + esc(r.code) + "\" data-status=\"" + esc(r.status) + "\">" +
         "<td class=\"c-code\">" + decLink(r.code) + "</td>" +
         "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + "</td>" +
-        "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (r.status === "Removed" ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
-        "<td class=\"c-when\">" + esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span></td>" +
+        "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (r.status === "Removed" && !opsOf(p, r.code).length ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
+        "<td class=\"c-when\">" + (unsaved ? "<span class=\"unsaved\">unsaved</span>" : esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span>") + "</td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(r.code) + "\"></div></td>" +
         (r.status === "Removed" ? "<td class=\"c-state\"></td>" : "<td class=\"c-state\" data-label=\"In code\">" + inCode(r) + "</td>") +
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(r.code) + "\"><span class=\"hint\">...</span></td></tr>";
@@ -582,8 +645,9 @@
     const draw = (focus) => {
       const g = S.dec.games.find((x) => x.path === p);
       if (!g || !g.data) return;
-      data = g.data;
-      all = g.all;
+      data = g.preview;
+      all = g.allPreview;
+      pend = g.pending;
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
       const shown = mode === "archive" ? Object.assign({}, data, { rows: g.archive.rows, questions: g.archive.questions }) : data;
       const secs = Decisions.sections(shown).map((s) => Object.assign({}, s, { topics: s.topics.filter((tp) => items(tp).length) })).filter((s) => s.topics.length);
@@ -598,6 +662,7 @@
           (s.flat ? s.topics.map(table).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
             "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(items(tp)), table(tp), false, "dec-topic")).join("")),
           false, "dec-area")).join("") : "<p class=\"empty\">" + (asks ? "No questions yet." : mode === "archive" ? "Nothing in the archive yet." : "No decisions yet.") + "</p>");
+      if (mode === "rows" && g.errors.length) box.querySelector(".dec-head").insertAdjacentHTML("afterend", "<p class=\"error\">Unsaved changes that cannot apply on the newest file: " + g.errors.map(decText).join("; ") + ". Undo them in the status menu of the row, or discard.</p>");
       if (g.archiveError) box.querySelector(".dec-head").insertAdjacentHTML("afterend", "<p class=\"error\">The archive could not be read: " + esc(g.archiveError) + ". Its codes are missing from links, search and readiness.</p>");
       syncAll();
       syncCopy();
@@ -708,27 +773,62 @@
     try { return await lookupUser(); } catch (err) { return null; }
   }
 
-  // One status change, saved at once on the newest file; the items that turn final move to the archive in the same
-  // commit. Then the view shows the commit of the save.
-  async function setStatus(p, op) {
-    const by = await signer();
-    if (!by) throw new Error("Your GitHub name is not known yet. Try again in a moment.");
-    op.by = by;
-    op.at = Decisions.stamp();
-    const res = await Save.saveStatus(S.gh, p, op, (c) => S.dec.index.has(c));
-    if (res.head) await loadTree(res.head);
-    if (S.redraw && S.path === p) S.redraw(res.moved.includes(op.code) ? null : op.code);
-    toast("Saved: " + op.code + " " + op.to + (res.changed.length > 1 ? "; Removed: " + res.changed.slice(1).join(", ") : "") +
-      (res.moved.length ? "; to the archive: " + res.moved.join(", ") : "") + (res.head ? " (" + res.head.commit.slice(0, 7) + ")." : "."));
+  function opsOf(p, code) { return S.ops.filter((o) => o.path === p && o.code === code); }
+  async function redrawOps(code) {
+    await refreshDecisions();
+    if (S.redraw) S.redraw(code);
+  }
+  // A status change or a replaces list of a row waits in S.ops until the person saves. A new change of a row replaces
+  // its earlier change of the same kind; a change back to the saved value removes it. Throws, and nothing changes, when
+  // the change breaks a rule after the other changes of its file.
+  function queue(p, op) {
+    const kind = "to" in op ? "to" : "replaces";
+    const list = S.ops.filter((o) => !(o.path === p && o.code === op.code && kind in o));
+    const g = S.dec.games.find((x) => x.path === p);
+    const saved = Decisions.views(g.data).find((r) => r.code === op.code);
+    const back = saved && (kind === "to" ? saved.status === op.to : saved.replaces.join() === op.replaces.join());
+    if (!back) {
+      const next = Object.assign({ path: p }, op), has = (c) => S.dec.index.has(c);
+      let t = g.text;
+      list.filter((o) => o.path === p).forEach((o) => { try { t = Decisions.applyOps(t, [o], "", Decisions.stamp(), has).text; } catch (e) { /* shown by the preview */ } });
+      Decisions.applyOps(t, [next], "", Decisions.stamp(), has);
+      list.push(next);
+    }
+    S.ops = list;
+    keepOps();
+    return redrawOps(op.code);
+  }
+  function undo(p, code) {
+    S.ops = S.ops.filter((o) => !(o.path === p && o.code === code));
+    keepOps();
+    return redrawOps(code);
   }
 
-  // The replaces list of one row, saved at once on the newest file. Its status, at and by stay.
-  async function setReplaces(p, op) {
-    const res = await Save.saveReplaces(S.gh, p, op);
-    if (res.head) await loadTree(res.head);
-    if (S.redraw && S.path === p) S.redraw(op.code);
-    toast(res.head ? "Saved: " + op.code + " replaces " + (res.replaces.join(", ") || "nothing") + " (" + res.head.commit.slice(0, 7) + ")." : "No change.");
+  // Each unsaved decision change in one commit on the newest files; the items that turn final move to the archive in
+  // it. A change that cannot apply stops the save; the changes stay.
+  async function saveOps() {
+    if (!S.ops.length || S.saving) return;
+    const sent = S.ops.slice();
+    S.saving = true;
+    updateSave();
+    try {
+      const by = await signer();
+      if (!by) throw new Error("Your GitHub name is not known yet. Try again in a moment.");
+      const res = await Save.saveOps(S.gh, sent, by, Decisions.stamp(), (c) => S.dec.index.has(c));
+      S.ops = S.ops.filter((o) => !sent.includes(o));
+      keepOps();
+      if (res.head) await loadTree(res.head);
+      else await refreshDecisions();
+      if (S.redraw) S.redraw();
+      toast(res.head ? "Saved " + sent.length + " decision change" + (sent.length > 1 ? "s" : "") + (res.moved.length ? "; to the archive: " + res.moved.join(", ") : "") + " (" + res.head.commit.slice(0, 7) + ")." : "No change.");
+    } catch (err) {
+      toast("Not saved: " + err.message);
+    } finally {
+      S.saving = false;
+      updateSave();
+    }
   }
+
 
   // done: what follows a run that went well. An error shows in [data-err] of box.
   function onSubmit(box, run, done) {
@@ -787,7 +887,7 @@
   // would move the Set button away from under the finger.
   function pickHome(list) { return list.closest(".popmenu") || list.parentNode; }
 
-  function fileRows(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.data) : []; }
+  function fileRows(p) { const g = S.dec.games.find((x) => x.path === p); return g && g.data ? Decisions.views(g.preview) : []; }
   function allRows() { return [...S.dec.index.values()].map((h) => h.row); }
 
   // A decision picker: the chosen codes (el.codes) as chips with a ×, and an input that searches rows().
@@ -839,14 +939,15 @@
   function statusMenu(p, row, data, chip) {
     const again = menuCode === row.code;
     closeMenu();
-    const to = Decisions.targets(row);
-    if (again || !to.length) return;
+    const to = Decisions.targets(row), pending = opsOf(p, row.code).length > 0;
+    if (again || (!to.length && !pending)) return;
     const main = $("#main");
     const menu = document.createElement("div");
     menu.className = "popmenu";
-    const linkable = row.status !== "Decided";
-    menu.innerHTML = "<div class=\"chips\">" + to.map((s) => "<button type=\"button\" class=\"chip " + Decisions.statusClass(s) + "\" data-to=\"" + esc(s) + "\">" + esc(s) + "</button>").join("") + "</div>" +
+    const linkable = row.status !== "Decided" && row.status !== "Removed";
+    menu.innerHTML = (to.length ? "<div class=\"chips\">" + to.map((s) => "<button type=\"button\" class=\"chip " + Decisions.statusClass(s) + "\" data-to=\"" + esc(s) + "\">" + esc(s) + "</button>").join("") + "</div>" : "") +
       (linkable ? "<button type=\"button\" class=\"link\" data-replaces>Replaces...</button>" : "") +
+      (pending ? "<button type=\"button\" class=\"link\" data-undo>Undo the unsaved change</button>" : "") +
       "<form class=\"decform\" hidden></form><p class=\"error\" data-err></p>";
     main.appendChild(menu);
     const form = $("form", menu), err = $("[data-err]", menu);
@@ -874,17 +975,13 @@
       ["mousedown", "touchstart"].forEach((t) => document.removeEventListener(t, off, true));
       document.removeEventListener("keydown", onKey);
     };
-    let busy = false;
+    if (pending) $("[data-undo]", menu).addEventListener("click", () => { closeMenu(); undo(p, row.code); });
     menu.querySelectorAll("[data-to]").forEach((b) => b.addEventListener("click", () => {
       const s = b.getAttribute("data-to"), need = Decisions.needs(s);
       menu.querySelectorAll("[data-to]").forEach((x) => x.classList.toggle("on", x === b));
       err.textContent = "";
       if (!need && s !== "Decided") {
-        form.hidden = true;
-        if (busy) return;
-        busy = true;
-        err.textContent = "Saving...";
-        setStatus(p, { code: row.code, to: s }).then(closeMenu, (e) => { err.textContent = e.message; }).then(() => { busy = false; });
+        try { queue(p, { code: row.code, to: s }); closeMenu(); } catch (e) { err.textContent = e.message; }
         return;
       }
       const input = need === "review" ? "<div class=\"field\">Review link (a URL or a path in the repo)<div class=\"pick\"><input name=\"field\" required autocomplete=\"off\" aria-label=\"Review link\" value=\"" + esc(row.review) + "\"></div></div>"
@@ -913,16 +1010,12 @@
       place();
       $("input", form).focus();
     });
+    // The change waits for Save. A rule that it breaks shows here, and nothing waits.
     onSubmit(menu, (f) => {
-      if (!f.getAttribute("data-to")) {
-        err.textContent = "Saving...";
-        return setReplaces(p, { code: row.code, replaces: $("[data-pick=replaces]", f).codes.slice() });
-      }
       const s = f.getAttribute("data-to"), need = Decisions.needs(s);
-      const op = { code: row.code, to: s };
+      const op = s ? { code: row.code, to: s } : { code: row.code, replaces: $("[data-pick=replaces]", f).codes.slice() };
       if (need) op[need] = need === "blockedBy" ? $("[data-pick=blockedBy]", f).codes.slice() : field(f, "field");
-      err.textContent = "Saving...";
-      return setStatus(p, op);
+      return queue(p, op);
     }, closeMenu);
     place();
   }
@@ -936,11 +1029,14 @@
     if (S.path !== p) return;
     const decs = {};
     S.dec.index.forEach((hit, code) => { decs[code] = [hit.row.status, hit.row.title]; });
+    const done = await archivedOf(folder).catch(() => null);
+    if (S.path !== p) return;
+    const pr = done && /\/pull\/(\d+)/.exec(done.url);
     const html = Frame.build({ path: p, files, decs, hash: "", nested: false });
     main.innerHTML = "<iframe class=\"livedoc\" sandbox=\"allow-scripts allow-popups\" src=\"frame.html\" title=\"" + esc(folder) + "\"></iframe>";
     const frame = $("iframe", main);
     frame.addEventListener("load", () => frame.contentWindow.postMessage({ html }, "*"), { once: true });
-    setTools(p);
+    setTools(p, done && /^https:\/\//.test(done.url) ? "<a class=\"ghost btn\" target=\"_blank\" rel=\"noopener\" href=\"" + esc(done.url) + "\" title=\"" + esc(done.url) + "\">" + esc(capital(done.label) + (pr ? " #" + pr[1] : "")) + "</a>" : "");
     S.frame = frame;
     S.cleanup = () => { S.frame = null; };
   }
@@ -1127,6 +1223,7 @@
     if (board) $("#project").href = C.project;
     else $("#project").removeAttribute("href");
     lookupUser();
+    loadOps();
     await loadTree(head);
     route();
   }
@@ -1177,10 +1274,17 @@
     syncAll();
   });
   $("#signOut").addEventListener("click", async () => {
-    if (!confirm("Sign out on this device? This removes the token and the files that this device keeps. An unsaved board stays.")) return;
+    if (!confirm("Sign out on this device? This removes the token and the files that this device keeps. An unsaved board and unsaved decision changes stay.")) return;
     try { localStorage.removeItem(TOKEN); localStorage.removeItem(REPO); } catch (e) { return; }
     await caches.delete("design-blobs");
     location.reload();
+  });
+  $("#save").addEventListener("click", saveOps);
+  $("#discard").addEventListener("click", () => {
+    if (!S.ops.length || !confirm("Discard your " + S.ops.length + " unsaved decision change" + (S.ops.length > 1 ? "s" : "") + "?")) return;
+    S.ops = [];
+    keepOps();
+    redrawOps(null);
   });
   window.addEventListener("hashchange", route);
   // A link to the row that the address already names gives no hashchange: show the row again.
