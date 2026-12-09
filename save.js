@@ -20,13 +20,27 @@
     throw new Error("Other saves came in at the same time. Try again.");
   }
 
-  // op: see Decisions.setStatus. exists(code): a row of another decisions file.
-  function saveStatus(gh, path, op, exists) {
-    return write(gh, path, (text) => {
-      const res = D.setStatus(text, op, exists);
-      const gone = res.changed.slice(1).map((c) => "- " + c + " Removed: replaced by " + op.code + "\n").join("");
-      return { text: res.text, changed: res.changed, message: "Save: " + op.code + " " + op.to + "\n" + (gone ? "\n" + gone : "") };
-    });
+  // op: see Decisions.setStatus. exists(code): a row of another decisions file. The items that turn final move to the
+  // archive.json of the game in the same commit. Returns { head, text, changed, moved }.
+  async function saveStatus(gh, path, op, exists) {
+    const archivePath = path.replace(/[^/]*$/, "archive.json");
+    for (let n = 0; n < TRIES; n++) {
+      const head = await gh.head();
+      const live = await gh.fileAt(path, head.commit);
+      if (!live) throw new Error(path + " is not in the repo.");
+      const old = await gh.fileAt(archivePath, head.commit);
+      const res = D.setStatus(live.text, op, exists);
+      const mv = D.archive(res.text, old ? old.text : "");
+      const notes = res.changed.slice(1).map((c) => "- " + c + " Removed: replaced by " + op.code + "\n").join("") +
+        (mv.moved.length ? "- Moved to " + archivePath + ": " + mv.moved.join(", ") + "\n" : "");
+      const files = [{ path, text: mv.text }].concat(mv.moved.length ? [{ path: archivePath, text: mv.archive }] : []);
+      try {
+        return { head: await gh.putFiles(files, head, "Save: " + op.code + " " + op.to + "\n" + (notes ? "\n" + notes : "")), text: mv.text, changed: res.changed, moved: mv.moved };
+      } catch (err) {
+        if (err.status !== 409) throw err;
+      }
+    }
+    throw new Error("Other saves came in at the same time. Try again.");
   }
 
   // op: { code, replaces: [codes] }; see Decisions.setReplaces.

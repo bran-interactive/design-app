@@ -72,6 +72,28 @@
       return { text: new TextDecoder().decode(bytes), sha: c.sha };
     }
 
+    // The text of a file at a commit: { text, sha }, or null when the commit has no such file.
+    async fileAt(path, commit) {
+      let c;
+      try { c = await this.call("GET", this.r("/contents/" + encodePath(path) + "?ref=" + encodeURIComponent(commit))); } catch (err) { if (err.status === 404) return null; throw err; }
+      const bytes = c.encoding === "base64" && c.content ? bytesFromBase64(c.content) : await this.blob(c.sha);
+      return { text: new TextDecoder().decode(bytes), sha: c.sha };
+    }
+
+    // One commit that writes several files ([{ path, text }]) on parent ({ commit, tree }), only when the branch is still
+    // at parent: else a 409. Returns { commit, tree } of the new commit.
+    async putFiles(files, parent, message) {
+      const tree = await this.call("POST", this.r("/git/trees"), { base_tree: parent.tree, tree: files.map((f) => ({ path: f.path, mode: "100644", type: "blob", content: f.text })) });
+      const commit = await this.call("POST", this.r("/git/commits"), { message, tree: tree.sha, parents: [parent.commit] });
+      try {
+        await this.call("PATCH", this.r("/git/refs/heads/" + encodeURIComponent(this.branch)), { sha: commit.sha, force: false });
+      } catch (err) {
+        if (err.status === 422) err.status = 409;
+        throw err;
+      }
+      return { commit: commit.sha, tree: tree.sha };
+    }
+
     // One commit that writes the file, only when the file on the branch still has the blob sha: else a 409.
     // Returns { commit, tree } of the new commit.
     async putFile(path, text, sha, message) {

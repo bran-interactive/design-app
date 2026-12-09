@@ -8,10 +8,12 @@ const G = require("./glossary.js");
 
 const HELP = `Usage: node table.js <command> [options] [--repo <path>]
 The repo: the design repo with <game>/decisions.json (default: the current folder). Text with spaces goes in quotes.
+<game>/decisions.json holds the current items; <game>/archive.json the final ones (a Removed row, a Dropped question, an
+Answered question whose decisions are each Decided or Removed). Each write moves the items that turn final.
 No option takes an empty value: leave out --topic for an area with no topics.
 A text with " or $ goes through --file (ask, add, answer): a JSON file with the same keys as the flags; --by stays a flag.
 
-check    Check each */decisions.json against the rules, and that each glossary term and each state cell
+check    Check each */decisions.json and */archive.json against the rules, and that each glossary term and each state cell
          (<td class="state">) of a game has known codes. Exit 0 clean, 1 findings.
          node table.js check
 ask      Add an Open question. Prints its code.
@@ -32,6 +34,8 @@ status   Change the status of a row (Undecided, Review, Blocked, Decided, Remove
          node table.js status DEC-00012 Blocked --blocked-by QUE-00003,DEC-00004 --by "<handle>"
          node table.js status DEC-00012 Removed --reason "..." --by "<handle>"
          node table.js status QUE-00012 Dropped --reason "..." --by "<handle>"
+archive  Move each final item of each decisions.json to the archive.json of its game. Prints the moved codes.
+         node table.js archive
 ready    Is each code ready? One line for each code. Exit 0 all ready, 1 one or more not ready, 2 wrong use or error.
          node table.js ready QUE-00012,DEC-00140
          node table.js ready --issue <owner>/<repo>#<number>   (the "Blocked by:" line of the issue body, with gh)
@@ -85,33 +89,40 @@ function repoOf(a) {
   let games = [];
   try { games = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, "decisions.json"))).map((d) => d.name).sort(); } catch (e) { games = []; }
   if (!games.length) throw new Stop("No <game>/decisions.json in " + root + ". Run in the root of the design repo, or give --repo <path>.", 2);
-  return {
-    root,
-    files: games.map((g) => ({ game: g, path: g + "/decisions.json", full: path.join(root, g, "decisions.json"), text: fs.readFileSync(path.join(root, g, "decisions.json"), "utf8") }))
-  };
+  // archive: the archive file of the game; text "" when there is none yet.
+  const file = (g, name) => { const full = path.join(root, g, name); return { path: g + "/" + name, full, text: fs.existsSync(full) ? fs.readFileSync(full, "utf8") : "" }; };
+  return { root, files: games.map((g) => Object.assign({ game: g, archive: file(g, "archive.json") }, file(g, "decisions.json"))) };
 }
+// The decisions files, and the archive files that exist.
+function allFiles(repo) { return [].concat(...repo.files.map((f) => (f.archive.text ? [f, f.archive] : [f]))); }
 
-// The parsed tables of all games; a write stops when one does not parse, as its codes are not known.
+// The parsed tables of all games, archives too; a write stops when one does not parse, as its codes are not known.
 function tables(repo) {
-  return repo.files.map((f) => {
+  return allFiles(repo).map((f) => {
     try { return D.parse(f.text); } catch (err) { throw new Stop(f.path + " does not parse: " + err.message + ". Fix it, then run: node table.js check", 2); }
   });
 }
 
-// The file that holds a code, as a row or a question.
+// The decisions file that holds a code, as a row or a question. A code of an archive is final: it does not change.
 function fileOf(repo, code) {
-  const all = tables(repo);
-  const i = all.findIndex((d) => d.rows.concat(d.questions).some((x) => x && x.code === code));
-  if (i < 0) throw new Stop(code + " is not in a decisions table of " + repo.root + ".", 1);
-  return repo.files[i];
+  tables(repo);
+  const has = (f) => { const d = D.parse(f.text); return d.rows.concat(d.questions).some((x) => x && x.code === code); };
+  const f = repo.files.find(has);
+  if (f) return f;
+  const a = repo.files.find((x) => x.archive.text && has(x.archive));
+  if (a) throw new Stop(code + " is in " + a.archive.path + ": it is final and does not change.", 1);
+  throw new Stop(code + " is not in a decisions table of " + repo.root + ".", 1);
 }
 
+// The write of a command on a decisions file, then the move of each item that turned final to the archive.
 function write(f, run) {
-  let res;
-  try { res = run(f.text); } catch (err) { throw err instanceof Stop ? err : new Stop(err.message, 1); }
-  fs.writeFileSync(f.full, res.text);
-  return res;
+  let res, moved;
+  try { res = run(f.text); moved = D.archive(res.text, f.archive.text); } catch (err) { throw err instanceof Stop ? err : new Stop(err.message, 1); }
+  fs.writeFileSync(f.full, moved.text);
+  if (moved.moved.length) fs.writeFileSync(f.archive.full, moved.archive);
+  return Object.assign(res, { moved: moved.moved });
 }
+function saidMoved(res, f) { if (res.moved.length) console.log("Moved to " + f.archive.path + ": " + res.moved.join(", ")); }
 
 function by(a) { return must(a, "by").trim(); }
 
@@ -125,7 +136,7 @@ function filesOf(root, dir) {
 // code is in a table.
 function pageFindings(repo) {
   const known = new Set(), out = [];
-  repo.files.forEach((f) => { try { const d = D.parse(f.text); d.rows.concat(d.questions).forEach((x) => { if (x && typeof x.code === "string") known.add(x.code); }); } catch (e) { /* check reports it */ } });
+  allFiles(repo).forEach((f) => { try { const d = D.parse(f.text); d.rows.concat(d.questions).forEach((x) => { if (x && typeof x.code === "string") known.add(x.code); }); } catch (e) { /* check reports it */ } });
   const codes = (at, what, list) => {
     if (!list.length) out.push({ path: at, code: what, text: "has no code: give it a row or a question" });
     list.filter((c) => !known.has(c)).forEach((c) => out.push({ path: at, code: what, text: c + ": no table has that code" }));
@@ -143,10 +154,18 @@ const commands = {
   check(a) {
     take(a, []);
     const repo = repoOf(a);
-    const found = D.check(repo.files.map((f) => ({ path: f.path, text: f.text }))).concat(pageFindings(repo));
+    const found = D.check(allFiles(repo).map((f) => ({ path: f.path, text: f.text }))).concat(pageFindings(repo));
     found.forEach((x) => console.log(x.path + ": " + x.code + ": " + x.text));
     if (found.length) return 1;
-    console.log("No findings in " + repo.files.map((f) => f.path).join(", ") + ".");
+    console.log("No findings in " + allFiles(repo).map((f) => f.path).join(", ") + ".");
+    return 0;
+  },
+
+  archive(a) {
+    take(a, []);
+    const repo = repoOf(a);
+    tables(repo);
+    repo.files.forEach((f) => saidMoved(write(f, (text) => ({ text })), f));
     return 0;
   },
 
@@ -155,6 +174,7 @@ const commands = {
     const repo = repoOf(a), f = gameFile(repo, must(t, "game"));
     const res = write(f, (text) => D.ask(text, { code: D.nextCode(tables(repo), "QUE"), area: must(t, "area"), topic: t.flags.topic, title: must(t, "title"), description: must(t, "description"), review: t.flags.review, by: by(a), at: D.stamp() }));
     console.log(res.changed[0]);
+    saidMoved(res, f);
     return 0;
   },
 
@@ -163,6 +183,7 @@ const commands = {
     const repo = repoOf(a), f = gameFile(repo, must(t, "game"));
     const res = write(f, (text) => D.addRow(text, { code: D.nextCode(tables(repo), "DEC"), area: must(t, "area"), topic: t.flags.topic, title: must(t, "title"), description: must(t, "description"), replaces: codes(t.flags.replaces), by: by(a), at: D.stamp() }));
     console.log(res.changed[0]);
+    saidMoved(res, f);
     return 0;
   },
 
@@ -183,6 +204,7 @@ const commands = {
     const rows = given.rows.map((r, i) => Object.assign({}, r && typeof r === "object" ? r : {}, { code: "DEC-" + String(first + i).padStart(5, "0") }));
     const res = write(f, (text) => D.answer(text, { code, answer: given.answer, rows, by: by(a), at: D.stamp() }));
     console.log(res.changed.slice(1).join("\n"));
+    saidMoved(res, f);
     return 0;
   },
 
@@ -195,8 +217,9 @@ const commands = {
     if (code.startsWith("QUE-")) {
       if (to === "Answered") throw new Stop(code + ": a question is Answered only with: node table.js answer " + code + " ...", 1);
       if (to !== "Dropped") throw new Stop(code + ": " + to + " is not a status to set on a question. Only Dropped (with --reason); Answered comes with the answer command.", 1);
-      write(f, (text) => D.drop(text, { code, reason: a.flags.reason, by: who, at }));
+      const res = write(f, (text) => D.drop(text, { code, reason: a.flags.reason, by: who, at }));
       console.log(code + " Dropped");
+      saidMoved(res, f);
       return 0;
     }
     const all = tables(repo);
@@ -204,6 +227,7 @@ const commands = {
     const res = write(f, (text) => D.setStatus(text, { code, to, review: a.flags.review, blockedBy: codes(a.flags["blocked-by"]), reason: a.flags.reason, by: who, at }, exists));
     console.log(code + " " + to);
     res.changed.slice(1).forEach((c) => console.log(c + " Removed: replaced by " + code));
+    saidMoved(res, f);
     return 0;
   },
 

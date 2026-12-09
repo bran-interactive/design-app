@@ -4,15 +4,20 @@
   const ATTENTION = ["Undecided", "Blocked", "Review"];
   const Q_STATUSES = ["Open", "Answered", "Dropped"];
   const TEXTS = ["code", "title", "description", "area", "topic", "status", "at", "by", "review", "reason", "codeState", "codeNote"];
-  const LISTS = ["replaces", "blockedBy", "issues"];
+  const LISTS = ["replaces", "blockedBy", "issues", "codeFiles"];
   const Q_TEXTS = ["code", "title", "description", "area", "topic", "status", "at", "by", "answer", "reason", "review"];
   const ONE = /^DEC-\d{5}$/;
   const QUE = /^QUE-\d{5}$/;
   const ANY = /^(?:DEC|QUE)-\d{5}$/;
   const AT = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
   const NEEDS = { Review: "review", Blocked: "blockedBy", Removed: "reason", Dropped: "reason" };
-  // The fields of an item of the file, in the order of a new item: text, a list of codes, or a score (null or 0 to 10).
-  const ROW_FIELDS = { code: "text", title: "text", description: "text", area: "text", topic: "text", status: "text", at: "text", by: "text", replaces: "list", blockedBy: "list", review: "text", reason: "text", codeScore: "score", codeChecked: "text", codeNote: "text" };
+  // The fields of an item of the file, in the order of a new item: text, a list of codes, a list of paths, or a score
+  // (null or 0 to 10).
+  const ROW_FIELDS = { code: "text", title: "text", description: "text", area: "text", topic: "text", status: "text", at: "text", by: "text", replaces: "list", blockedBy: "list", review: "text", reason: "text", codeScore: "score", codeChecked: "text", codeNote: "text", codeFiles: "paths" };
+  // The code fields of a row as a Removed row has them.
+  const NO_CODE = { codeScore: null, codeChecked: "", codeNote: "", codeFiles: [] };
+  // A new archive file of a game: its final items.
+  const ARCHIVE = "{\n  \"questions\": [],\n  \"rows\": []\n}\n";
   const Q_FIELDS = { code: "text", title: "text", description: "text", area: "text", topic: "text", status: "text", at: "text", by: "text", answer: "text", decisions: "list", reason: "text", review: "text" };
 
   function fail(message) { throw new Error(message); }
@@ -192,11 +197,11 @@
       if (!v) fail(need === "review" ? "Review needs a review link." : "Removed needs a reason.");
       set[need] = v;
     }
-    const changes = [{ code: row.code, set: Object.assign(set, { status: op.to, at: op.at, by: op.by }) }];
+    const changes = [{ code: row.code, set: Object.assign(set, { status: op.to, at: op.at, by: op.by }, op.to === "Removed" ? NO_CODE : {}) }];
     if (op.to === "Decided") {
       row.replaces.forEach((c) => {
         const t = find(data, c);
-        if (t && t.status !== "Removed") changes.push({ code: c, set: { status: "Removed", reason: "replaced by " + row.code, at: op.at, by: op.by } });
+        if (t && t.status !== "Removed") changes.push({ code: c, set: Object.assign({ status: "Removed", reason: "replaced by " + row.code, at: op.at, by: op.by }, NO_CODE) });
       });
     }
     return change(text, changes);
@@ -252,13 +257,15 @@
       if (!(k in x)) out.push("has no " + k);
       else if (t === "text") need(typeof v === "string", k + " is not a text");
       else if (t === "list") need(Array.isArray(v) && v.every((c) => typeof c === "string"), k + " is not a list of codes");
+      else if (t === "paths") need(Array.isArray(v) && v.every((c) => typeof c === "string" && c.trim()), k + " is not a list of file paths");
       else need(v === null || (typeof v === "number" && v >= 0 && v <= 10), k + " is not null or a number from 0 to 10");
     });
     const v = kind === "row" ? view(x) : questionView(x);
     need((kind === "row" ? ONE : QUE).test(v.code), "code is not like " + (kind === "row" ? "DEC-00012" : "QUE-00012"));
     need(statuses.includes(v.status), "status " + JSON.stringify(v.status) + " is not a status of a " + kind + " (" + statuses.join(", ") + ")");
-    const area = areas.find((a) => a.name === v.area);
-    if (!area) out.push("area " + JSON.stringify(v.area) + " is not in areas (" + areas.map((a) => a.name).join(", ") + ")");
+    // areas null: an archive, whose items may have old areas.
+    const area = areas && areas.find((a) => a.name === v.area);
+    if (!areas) { /* no area check */ } else if (!area) out.push("area " + JSON.stringify(v.area) + " is not in areas (" + areas.map((a) => a.name).join(", ") + ")");
     else if (area.topics.length) need(area.topics.includes(v.topic), "topic " + JSON.stringify(v.topic) + " is not a topic of " + v.area + " (" + area.topics.join(", ") + ")");
     else need(v.topic === "", "topic " + JSON.stringify(v.topic) + ": " + v.area + " has no topics; the topic is \"\"");
     need(AT.test(v.at), "at " + JSON.stringify(v.at) + " is not like 2026-12-01 08:23");
@@ -270,7 +277,7 @@
       need(v.status !== "Review" || v.review.trim(), "Review needs a review link");
       need(v.status !== "Blocked" || v.blockedBy.length, "Blocked needs blockedBy codes");
       need(v.status !== "Removed" || v.reason.trim(), "Removed needs a reason");
-      need(v.status !== "Removed" || ((x.codeScore === null || x.codeScore === undefined) && v.codeChecked === "" && v.codeNote === ""), "Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\"");
+      need(v.status !== "Removed" || ((x.codeScore === null || x.codeScore === undefined) && v.codeChecked === "" && v.codeNote === "" && !v.codeFiles.length), "Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\", codeFiles []");
       v.replaces.forEach((c) => { need(ONE.test(c), "replaces " + c + " is not a code like DEC-00012"); need(c !== v.code, "replaces itself"); });
       v.blockedBy.forEach((c) => { need(ANY.test(c), "blockedBy " + c + " is not a code like DEC-00012 or QUE-00012"); need(c !== v.code, "blocks itself"); });
     } else {
@@ -285,10 +292,11 @@
     return out;
   }
 
-  // The text with one item added at the end of its list (key), on one line as the other items. A file with no such list
-  // gets it before "rows". Of the lines there were, only the last item of the list changes: it gets a comma.
+  // The text with one item (an object, or the JSON text of its line) added at the end of its list (key), on one line as
+  // the other items. A file with no such list gets it before "rows". Of the lines there were, only the last item of the
+  // list changes: it gets a comma.
   function addLine(text, key, item) {
-    const lines = text.split("\n"), cr = text.includes("\r\n") ? "\r" : "", json = JSON.stringify(item);
+    const lines = text.split("\n"), cr = text.includes("\r\n") ? "\r" : "", json = typeof item === "string" ? item : JSON.stringify(item);
     const keyAt = (k) => lines.findIndex((l) => l.trimStart().startsWith(JSON.stringify(k) + ":") || l.trimStart().startsWith(JSON.stringify(k) + " :"));
     const at = keyAt(key);
     if (at < 0) {
@@ -335,7 +343,7 @@
       if (!t) fail(c + " is not a row of this table.");
       if (t.status === "Removed") fail(c + " is Removed already.");
     });
-    return { code: r.code, title: clean(r.title), description: clean(r.description), area: clean(r.area), topic: clean(r.topic), status: "Undecided", at, by: clean(by), replaces, blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "" };
+    return { code: r.code, title: clean(r.title), description: clean(r.description), area: clean(r.area), topic: clean(r.topic), status: "Undecided", at, by: clean(by), replaces, blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "", codeFiles: [] };
   }
 
   // The writes of agents, on the text of the file, as setStatus: { text, changed: [codes] }; only the needed lines
@@ -383,6 +391,46 @@
     return change(text, [{ code: q.code, set: { status: "Dropped", reason, at: op.at, by: clean(op.by) } }]);
   }
 
+  // The rows of tables by code (the first one of a code).
+  function rowMap(tables) {
+    const rows = new Map();
+    tables.forEach((d) => views(d).forEach((r) => { if (!rows.has(r.code)) rows.set(r.code, r); }));
+    return rows;
+  }
+  // The decisions of an Answered question, each resolved, that are not Decided or Removed (or not a row).
+  function openDecisions(rows, q) {
+    return [...new Set(q.decisions.map((c) => resolve(rows, c)))].filter((c) => !rows.has(c) || !["Decided", "Removed"].includes(rows.get(c).status));
+  }
+  // A final item: a Removed row, a Dropped question, or an Answered question with no decision open. rows: rowMap.
+  function isFinal(rows, x) {
+    if (ONE.test(x.code)) return x.status === "Removed";
+    return x.status === "Dropped" || (x.status === "Answered" && !openDecisions(rows, x).length);
+  }
+
+  // Moves each final item of a game's decisions file to its archive file, line for line. archiveText: "" or null for no
+  // archive file yet. Returns { text, archive, moved: [codes] }; with nothing to move, both texts stay as they are.
+  function archive(text, archiveText) {
+    const live = parse(text), old = parse(archiveText || ARCHIVE);
+    const rows = rowMap([live, old]);
+    const moved = views(live).concat(questions(live)).filter((x) => isFinal(rows, x)).map((x) => x.code);
+    if (!moved.length) return { text, archive: archiveText || "", moved };
+    const lines = text.split("\n");
+    let out = archiveText || ARCHIVE;
+    moved.forEach((code) => {
+      const i = rowLine(lines, code);
+      out = addLine(out, ONE.test(code) ? "rows" : "questions", lines[i].trim().replace(/,$/, ""));
+      // The last item of a list: the item before it loses its comma.
+      if (!/,\s*$/.test(lines[i]) && i > 0 && lines[i - 1].trim().startsWith("{")) {
+        const t = lines[i - 1].replace(/\s+$/, "");
+        if (t.endsWith(",")) lines[i - 1] = t.slice(0, -1) + lines[i - 1].slice(t.length);
+      }
+      lines.splice(i, 1);
+    });
+    const res = lines.join("\n");
+    parse(res);
+    return { text: res, archive: out, moved };
+  }
+
   // The next free code of a sequence (prefix "DEC" or "QUE") over the tables of all games.
   function nextCode(tables, prefix) {
     let n = 0;
@@ -424,14 +472,22 @@
       tables.push({ path: f.path, data, onLine, items });
     });
     const exists = (c) => (ONE.test(c) ? rowsAt.has(c) : qsAt.has(c));
+    // A game: its decisions file and its archive file. An archive holds only final items; a decisions file none.
+    const isArchive = (t) => /(^|\/)archive\.json$/.test(t.path);
+    const gameOf = (t) => t.path.replace(/[^/]*$/, "");
     tables.forEach((t) => {
-      const areas = areaList(t.data);
-      const rowHere = (c) => t.data.rows.find((r) => isObj(r) && r.code === c) || null;
+      const game = tables.filter((o) => gameOf(o) === gameOf(t));
+      const areas = isArchive(t) ? null : areaList(t.data);
+      const gameRows = [].concat(...game.map((o) => o.data.rows));
+      const rows = rowMap(game.map((o) => o.data));
+      const rowHere = (c) => gameRows.find((r) => isObj(r) && r.code === c) || null;
       t.items.forEach((it) => {
         const say = (text) => out.push({ path: t.path, code: it.code || it.label, text });
         if (!isObj(it.x)) { say("is not a JSON object"); return; }
         if (it.code && !t.onLine.get(it.code)) say("is not one object on one line");
         itemFindings(it.x, it.kind, areas).forEach(say);
+        if (isArchive(t) && !["Removed", "Answered", "Dropped"].includes(it.x.status)) say("is " + it.x.status + ": an archive holds only final items (a Removed row, an Answered or Dropped question)");
+        if (!isArchive(t) && (it.kind === "row" ? readable(it.x) : readableQuestion(it.x)) && isFinal(rows, it.kind === "row" ? view(it.x) : questionView(it.x))) say("is final: move it to " + gameOf(t) + "archive.json with: node table.js archive");
         if (it.code) {
           const paths = where.get(it.code), here = paths.filter((p) => p === t.path).length;
           const other = [...new Set(paths.filter((p) => p !== t.path))];
@@ -440,7 +496,7 @@
         }
         const v = it.kind === "row" ? view(it.x) : questionView(it.x);
         if (it.kind === "row") {
-          v.replaces.filter((c) => ONE.test(c) && !rowHere(c)).forEach((c) => say("replaces " + c + ": no row of this file has that code"));
+          v.replaces.filter((c) => ONE.test(c) && !rowHere(c)).forEach((c) => say("replaces " + c + ": no row of this game has that code"));
           v.blockedBy.filter((c) => ANY.test(c) && !exists(c)).forEach((c) => say("blockedBy " + c + ": no table has that code"));
           if (v.status === "Decided") v.replaces.forEach((c) => {
             const r = rowHere(c);
@@ -473,11 +529,8 @@
   // names nothing. A DEC- code is ready when its resolved row is Decided; a QUE- code when the question is settled:
   // Answered, none of its resolved decisions is open, and one or more is Decided.
   function ready(tables, code) {
-    const rows = new Map(), qs = new Map();
-    tables.forEach((d) => {
-      views(d).forEach((r) => { if (!rows.has(r.code)) rows.set(r.code, r); });
-      questions(d).forEach((q) => { if (!qs.has(q.code)) qs.set(q.code, q); });
-    });
+    const rows = rowMap(tables), qs = new Map();
+    tables.forEach((d) => questions(d).forEach((q) => { if (!qs.has(q.code)) qs.set(q.code, q); }));
     const out = (ok, text, error) => ({ code, ready: ok, error: !!error, text });
     const state = (r) => (r.status || "no status") + (r.status === "Removed" || r.status === "Dropped" ? ": " + r.reason : "");
     if (ONE.test(code)) {
@@ -491,7 +544,7 @@
     if (!q) return out(false, code + " is not a question of a decisions table", true);
     if (q.status !== "Answered") return out(false, code + " is " + state(q));
     const made = [...new Set(q.decisions.map((c) => resolve(rows, c)))];
-    const open = made.filter((c) => !rows.has(c) || !["Decided", "Removed"].includes(rows.get(c).status));
+    const open = openDecisions(rows, q);
     if (open.length) return out(false, code + ": " + open.map((c) => c + (rows.has(c) ? " is " + (rows.get(c).status || "no status") : " is not a row")).join(", "));
     if (!made.some((c) => rows.get(c).status === "Decided")) return out(false, code + ": no decision of its answer stays; ask again");
     return out(true, code + " is settled");
@@ -575,7 +628,7 @@
 
   const api = {
     STATUSES, Q_STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, readableQuestion, questions, unreadable,
-    setStatus, setReplaces, addRow, ask, answer, drop, nextCode, check, ready, blockedByCodes,
+    setStatus, setReplaces, addRow, ask, answer, drop, archive, nextCode, check, ready, blockedByCodes,
     targets, needs, sortRows, sortQuestions, attention, sections, search, derived
   };
   if (typeof module === "object" && module.exports) module.exports = api;
