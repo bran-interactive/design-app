@@ -604,3 +604,9 @@ test("archive: a blank line before the last item of a list; the item before it s
   assert.deepEqual(res.moved, ["DEC-00002"]);
   assert.deepEqual(D.parse(res.text).rows.map((r) => r.code), ["DEC-00001"]);
 });
+
+test("values: the lines of values.js with a name; valuesIn: each {name} of a text once", () => {
+  const v = D.values("window.WORKBENCH_VALUES = [\n  {\"name\":\"a\",\"value\":1},\n  {\"name\":\"b.c\",\"value\":2}\n  // {\"name\":\"x\"\n];\n");
+  assert.deepEqual([...v.keys()], ["a", "b.c"]);
+  assert.deepEqual(D.valuesIn("A {a} and {b.c}, {a} again; {1x} and { a } are not names."), ["a", "b.c"]);
+});

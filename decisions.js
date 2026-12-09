@@ -334,8 +334,26 @@
     return addLine(text, kind === "row" ? "rows" : "questions", item);
   }
 
-  // A new Undecided row. Each code it replaces is a row of this table that is not Removed.
+  // The values of a game: each line of <game>/workbench/values.js that is one JSON object with a name, by name.
+  function values(text) {
+    const out = new Map();
+    String(text || "").split("\n").forEach((l) => {
+      const t = l.trim().replace(/,$/, "");
+      if (!t.startsWith("{")) return;
+      try { const v = JSON.parse(t); if (isObj(v) && typeof v.name === "string") out.set(v.name, v); } catch (e) { /* not a value line */ }
+    });
+    return out;
+  }
+  // A row names a value of values.js in braces: {backpackCap}. Its number lives only there.
+  const VALUE = /\{([A-Za-z][\w.]*)\}/g;
+  function valuesIn(text) { return [...new Set([...String(text || "").matchAll(VALUE)].map((m) => m[1]))]; }
+
+  // A new Undecided row. Each code it replaces is a row of this table that is not Removed. No number in its text: a
+  // number is a value of values.js, named in braces.
   function newRow(data, r, by, at) {
+    if (/\d/.test((clean(r.title) + " " + clean(r.description)).replace(/(?:DEC|QUE)-\d{5}/g, "").replace(VALUE, ""))) {
+      fail("A row has no number: name its value of values.js in braces, like {backpackCap}; the value lives only there.");
+    }
     const replaces = codeList(r.replaces);
     replaces.forEach((c) => {
       if (!ONE.test(c)) fail("Replaces: " + c + " is not a code like DEC-00012.");
@@ -442,9 +460,10 @@
     return prefix + "-" + String(n + 1).padStart(5, "0");
   }
 
-  // The findings of the decisions files of a repo. files: [{ path, text }]. Returns [{ path, code, text }] in the order
-  // of the files and their items; code is "file" for a finding of the whole file.
-  function check(files) {
+  // The findings of the decisions files of a repo. files: [{ path, text }]. values: { "<game>/": values(text) } of each
+  // game with a values.js; a current row names only values of its game. Returns [{ path, code, text }] in the order of
+  // the files and their items; code is "file" for a finding of the whole file.
+  function check(files, values) {
     const out = [];
     const tables = [], rowsAt = new Map(), qsAt = new Map(), where = new Map();
     files.forEach((f) => {
@@ -488,6 +507,11 @@
         if (!isObj(it.x)) { say("is not a JSON object"); return; }
         if (it.code && !t.onLine.get(it.code)) say("is not one object on one line");
         itemFindings(it.x, it.kind, areas).forEach(say);
+        if (!isArchive(t) && it.kind === "row" && readable(it.x)) {
+          const known = (values || {})[gameOf(t)];
+          valuesIn(it.x.title + " " + it.x.description).filter((n) => !known || !known.has(n))
+            .forEach((n) => say("names the value {" + n + "}: no value of " + gameOf(t) + "workbench/values.js has that name"));
+        }
         if (isArchive(t) && !["Removed", "Answered", "Dropped"].includes(it.x.status)) say("is " + it.x.status + ": an archive holds only final items (a Removed row, an Answered or Dropped question)");
         if (!isArchive(t) && (it.kind === "row" ? readable(it.x) : readableQuestion(it.x)) && isFinal(rows, it.kind === "row" ? view(it.x) : questionView(it.x))) say("is final: move it to " + gameOf(t) + "archive.json with: node table.js archive");
         if (it.code) {
@@ -630,7 +654,7 @@
 
   const api = {
     STATUSES, Q_STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, readableQuestion, questions, unreadable,
-    setStatus, setReplaces, addRow, ask, answer, drop, archive, nextCode, check, ready, blockedByCodes,
+    setStatus, setReplaces, addRow, ask, answer, drop, archive, values, valuesIn, nextCode, check, ready, blockedByCodes,
     targets, needs, sortRows, sortQuestions, attention, sections, search, derived
   };
   if (typeof module === "object" && module.exports) module.exports = api;

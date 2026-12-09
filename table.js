@@ -13,7 +13,8 @@ Answered question whose decisions are each Decided or Removed). Each write moves
 No option takes an empty value: leave out --topic for an area with no topics.
 A text with " or $ goes through --file (ask, add, answer): a JSON file with the same keys as the flags; --by stays a flag.
 
-check    Check each */decisions.json and */archive.json against the rules, and that each glossary term and each state cell
+check    Check each */decisions.json and */archive.json against the rules, each {value} of a current row against
+         <game>/workbench/values.js, and that each glossary term and each state cell
          (<td class="state">) of a game has known codes. Exit 0 clean, 1 findings.
          node table.js check
 ask      Add an Open question. Prints its code.
@@ -155,7 +156,9 @@ const commands = {
   check(a) {
     take(a, []);
     const repo = repoOf(a);
-    const found = D.check(allFiles(repo).map((f) => ({ path: f.path, text: f.text }))).concat(pageFindings(repo));
+    const values = {};
+    repo.files.forEach((f) => { const v = path.join(repo.root, f.game, "workbench", "values.js"); if (fs.existsSync(v)) values[f.game + "/"] = D.values(fs.readFileSync(v, "utf8")); });
+    const found = D.check(allFiles(repo).map((f) => ({ path: f.path, text: f.text })), values).concat(pageFindings(repo));
     found.forEach((x) => console.log(x.path + ": " + x.code + ": " + x.text));
     if (found.length) return 1;
     console.log("No findings in " + allFiles(repo).map((f) => f.path).join(", ") + ".");
