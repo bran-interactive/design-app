@@ -8,7 +8,7 @@ function row(code, extra) {
   return Object.assign({ code, title: "Row " + code, description: "", area: "A", topic: "t1", status: "Undecided", at: AT, by: "someone", replaces: [], blockedBy: [], review: "", reason: "", codeState: "not checked", issues: [] }, extra);
 }
 function scored(code, extra) {
-  return Object.assign({ code, title: "Row " + code, description: "", area: "A", topic: "t1", status: "Undecided", at: AT, by: "someone", replaces: [], blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "" }, extra);
+  return Object.assign({ code, title: "Row " + code, description: "", area: "A", topic: "t1", status: "Undecided", at: AT, by: "someone", replaces: [], blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "", codeFiles: [] }, extra);
 }
 function table(rows, areas) {
   return D.parse(JSON.stringify({ codeRepo: "o/r", areas: areas || [{ name: "A", topics: ["t1", "t2"] }], rows }));
@@ -85,20 +85,20 @@ test("Decided removes each row it replaces, with the same by and at; a Removed r
   assert.deepEqual(res.changed, ["DEC-00004", "DEC-00001"]);
   assert.deepEqual(changed(before, res.text), [6, 9]);
   const rows = rowsOf(res.text);
-  assert.deepEqual(rows[0], row("DEC-00001", { status: "Removed", reason: "replaced by DEC-00004", by: "me", at: "2026-12-02 10:00" }));
+  assert.deepEqual(rows[0], row("DEC-00001", { status: "Removed", reason: "replaced by DEC-00004", by: "me", at: "2026-12-02 10:00", codeScore: null, codeChecked: "", codeNote: "", codeFiles: [] }));
   assert.deepEqual(rows[1], row("DEC-00002", { status: "Removed", reason: "old", by: "x", at: "2026-01-01 00:00" }));
   assert.equal(rows[3].status, "Decided");
 });
 
-test("the new row shape: codeScore, codeChecked and codeNote stay as they are", () => {
-  const before = file([scored("DEC-00001", { codeScore: 7, codeChecked: "2026-11-30", codeNote: "close" }), scored("DEC-00002", { replaces: ["DEC-00001"] })]);
+test("the new row shape: a row that turns Removed gets its code fields reset; a Decided row keeps them", () => {
+  const rated = { codeScore: 7, codeChecked: "2026-11-30", codeNote: "close", codeFiles: ["src/a.cs"] };
+  const before = file([scored("DEC-00001", rated), scored("DEC-00002", Object.assign({ replaces: ["DEC-00001"] }, rated)), scored("DEC-00003", Object.assign({ status: "Decided" }, rated))]);
   const res = D.setStatus(before, op("DEC-00002", "Decided"));
   const rows = rowsOf(res.text);
-  assert.deepEqual(rows[0], scored("DEC-00001", { codeScore: 7, codeChecked: "2026-11-30", codeNote: "close", status: "Removed", reason: "replaced by DEC-00002", by: "me", at: "2026-12-02 10:00" }));
-  assert.equal(rows[1].codeScore, null);
-  const v = D.views(D.parse(res.text));
-  assert.equal(v[0].codeScore, 7);
-  assert.equal(v[0].codeNote, "close");
+  assert.deepEqual(rows[0], scored("DEC-00001", { status: "Removed", reason: "replaced by DEC-00002", by: "me", at: "2026-12-02 10:00" }));
+  assert.deepEqual(rows[1], scored("DEC-00002", Object.assign({ replaces: ["DEC-00001"], status: "Decided", by: "me", at: "2026-12-02 10:00" }, rated)));
+  assert.deepEqual(rowsOf(D.setStatus(before, op("DEC-00003", "Removed", { reason: "gone" })).text)[2], scored("DEC-00003", { status: "Removed", reason: "gone", by: "me", at: "2026-12-02 10:00" }));
+  assert.deepEqual(D.views(D.parse(before))[0].codeFiles, ["src/a.cs"]);
   assert.ok(!D.readable(scored("DEC-00003", { codeScore: "7" })));
 });
 
@@ -107,7 +107,7 @@ test("a field the app does not know, the key order and the separators stay byte 
   const before = "{\n  \"codeRepo\": \"o/r\",\n  \"areas\": [],\n  \"rows\": [\n" + line + "\n  ]\n}\n";
   const res = D.setStatus(before, op("DEC-00001", "Removed", { reason: "gone" }));
   assert.equal(res.text.split("\n")[4],
-    "    {\"code\": \"DEC-00001\", \"title\": \"A \\u00e9 \\\"q\\\" b\", \"extra\": {\"n\": [1.50, {\"x\": \"}],\"}]}, \"status\": \"Removed\", \"at\": \"2026-12-02 10:00\", \"by\": \"me\", \"replaces\": [], \"blockedBy\": [], \"review\": \"\", \"weird\": 1e3, \"reason\": \"gone\"}");
+    "    {\"code\": \"DEC-00001\", \"title\": \"A \\u00e9 \\\"q\\\" b\", \"extra\": {\"n\": [1.50, {\"x\": \"}],\"}]}, \"status\": \"Removed\", \"at\": \"2026-12-02 10:00\", \"by\": \"me\", \"replaces\": [], \"blockedBy\": [], \"review\": \"\", \"weird\": 1e3, \"reason\": \"gone\", \"codeScore\": null, \"codeChecked\": \"\", \"codeNote\": \"\", \"codeFiles\": []}");
   assert.deepEqual(changed(before, res.text), [4]);
 });
 
@@ -309,7 +309,7 @@ test("add: an Undecided row at the end of rows; replaces names rows of this tabl
   assert.deepEqual(res.changed, ["DEC-00003"]);
   const r = D.parse(res.text).rows[2];
   assert.deepEqual(r, fact("DEC-00003", { title: "Doors are red", description: "Each door is red.", replaces: ["DEC-00001"], by: "me", at: W.at }));
-  assert.deepEqual(Object.keys(r), ["code", "title", "description", "area", "topic", "status", "at", "by", "replaces", "blockedBy", "review", "reason", "codeScore", "codeChecked", "codeNote"]);
+  assert.deepEqual(Object.keys(r), ["code", "title", "description", "area", "topic", "status", "at", "by", "replaces", "blockedBy", "review", "reason", "codeScore", "codeChecked", "codeNote", "codeFiles"]);
   assert.throws(() => D.addRow(before, op({ title: "Red doors?" })), /a decision is a fact/);
   assert.throws(() => D.addRow(before, op({ description: "Red or blue?" })), /a decision is a fact/);
   assert.throws(() => D.addRow(before, op({ replaces: ["DEC-00002"] })), /Removed already/);
@@ -500,7 +500,9 @@ test("check: types, statuses, areas, topics, at; titles; no ? in an open row; wh
     "QUE-00001: title of a question ends with ?",
     "QUE-00002: Answered needs an answer",
     "QUE-00002: Answered needs decisions: the codes of the rows that the answer made",
+    "QUE-00002: is final: move it to g/archive.json with: node table.js archive",
     "QUE-00003: Dropped needs a reason",
+    "QUE-00003: is final: move it to g/archive.json with: node table.js archive",
     "QUE-00004: Open question has an answer or decisions: only an Answered question has them",
     "QUE-00004: Open question has a reason: only a Dropped question has one",
     "QUE-00005: status \"Closed\" is not a status of a question (Open, Answered, Dropped)",
@@ -512,17 +514,19 @@ test("check: types, statuses, areas, topics, at; titles; no ? in an open row; wh
     "DEC-00002: Review needs a review link",
     "DEC-00003: Blocked needs blockedBy codes",
     "DEC-00004: Removed needs a reason",
-    "DEC-00004: Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\"",
+    "DEC-00004: Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\", codeFiles []",
+    "DEC-00004: is final: move it to g/archive.json with: node table.js archive",
     "DEC-00005: status \"Proposed\" is not a status of a row (Undecided, Review, Blocked, Decided, Removed)",
     "DEC-00005: area \"Z\" is not in areas (A, B)",
     "DEC-00006: title has 61 characters; the max is 60",
     "DEC-00006: blocks itself",
-    "DEC-00006: replaces DEC-00099: no row of this file has that code",
+    "DEC-00006: replaces DEC-00099: no row of this game has that code",
     "DEC-00006: blockedBy QUE-00099: no table has that code",
     "DEC-00007: is Decided and replaces DEC-00008, but DEC-00008 is Undecided: set DEC-00008 Removed with the reason \"replaced by DEC-00007\"",
     "DEC-00009: codeScore is not null or a number from 0 to 10",
-    "DEC-00009: Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\"",
-    "DEC-00009: the reason names QUE-00098: no table has that code"
+    "DEC-00009: Removed needs the code fields reset: codeScore null, codeChecked \"\", codeNote \"\", codeFiles []",
+    "DEC-00009: the reason names QUE-00098: no table has that code",
+    "DEC-00011: is final: move it to g/archive.json with: node table.js archive"
   ]);
 });
 
@@ -530,21 +534,66 @@ test("check: a missing field; the data of the old shape has the fields it lacks 
   const text = qfile([{ code: "QUE-00001", title: "Which?", area: "A", topic: "t1", status: "Open", at: AT, by: "x" }], [row("DEC-00001")]);
   assert.deepEqual(findings([{ path: "g/decisions.json", text }]).map((l) => l.split(": ").slice(1).join(": ")), [
     "QUE-00001: has no description", "QUE-00001: has no answer", "QUE-00001: has no decisions", "QUE-00001: has no reason", "QUE-00001: has no review",
-    "DEC-00001: has no codeScore", "DEC-00001: has no codeChecked", "DEC-00001: has no codeNote"
+    "DEC-00001: has no codeScore", "DEC-00001: has no codeChecked", "DEC-00001: has no codeNote", "DEC-00001: has no codeFiles"
   ]);
 });
 
 test("check: each code of a moved to or replaced by reason exists, not only the first", () => {
-  const text = qfile([question("QUE-00001"), question("QUE-00002")], [
+  const text = qfile([question("QUE-00001"), question("QUE-00002")], [fact("DEC-00004", { status: "Decided", replaces: ["DEC-00003"] })]);
+  const old = qfile([], [
     fact("DEC-00001", { status: "Removed", reason: "moved to QUE-00001, QUE-00002" }),
     fact("DEC-00002", { status: "Removed", reason: "moved to QUE-00001, QUE-00097 and QUE-00098" }),
     fact("DEC-00003", { status: "Removed", reason: "replaced by DEC-00004, DEC-00099" }),
-    fact("DEC-00004", { status: "Decided", replaces: ["DEC-00003"] }),
     fact("DEC-00005", { status: "Removed", reason: "not needed: see DEC-00098" })
   ]);
-  assert.deepEqual(findings([{ path: "g/decisions.json", text }]).map((l) => l.slice("g/decisions.json: ".length)), [
-    "DEC-00002: the reason names QUE-00097: no table has that code",
-    "DEC-00002: the reason names QUE-00098: no table has that code",
-    "DEC-00003: the reason names DEC-00099: no table has that code"
+  assert.deepEqual(findings([{ path: "g/decisions.json", text }, { path: "g/archive.json", text: old }]), [
+    "g/archive.json: DEC-00002: the reason names QUE-00097: no table has that code",
+    "g/archive.json: DEC-00002: the reason names QUE-00098: no table has that code",
+    "g/archive.json: DEC-00003: the reason names DEC-00099: no table has that code"
   ]);
+});
+
+test("check: an archive holds only final items, with no area check; a decisions file none", () => {
+  const text = qfile([question("QUE-00001", { status: "Answered", answer: "Red", decisions: ["DEC-00002"] }), question("QUE-00003", { status: "Answered", answer: "Blue", decisions: ["DEC-00003"] })],
+    [fact("DEC-00002", { status: "Decided" }), fact("DEC-00003")]);
+  const old = qfile([question("QUE-00002", { status: "Open" })], [fact("DEC-00001", { status: "Removed", reason: "old", area: "Gone" }), fact("DEC-00004", { status: "Decided" })]);
+  assert.deepEqual(findings([{ path: "g/decisions.json", text }, { path: "g/archive.json", text: old }]), [
+    "g/decisions.json: QUE-00001: is final: move it to g/archive.json with: node table.js archive",
+    "g/archive.json: QUE-00002: is Open: an archive holds only final items (a Removed row, an Answered or Dropped question)",
+    "g/archive.json: DEC-00004: is Decided: an archive holds only final items (a Removed row, an Answered or Dropped question)"
+  ]);
+});
+
+test("archive: moves each final item, line for line; an Answered question waits while a decision of it is open", () => {
+  const before = qfile([
+    question("QUE-00001", { status: "Answered", answer: "Red", decisions: ["DEC-00001"] }),
+    question("QUE-00002", { status: "Answered", answer: "Blue", decisions: ["DEC-00002", "DEC-00003"] }),
+    question("QUE-00003", { status: "Dropped", reason: "no" }),
+    question("QUE-00004")
+  ], [
+    fact("DEC-00001", { status: "Removed", reason: "replaced by DEC-00004" }),
+    fact("DEC-00002", { status: "Decided" }),
+    fact("DEC-00003"),
+    fact("DEC-00004", { status: "Decided", replaces: ["DEC-00001"] }),
+    fact("DEC-00005", { status: "Removed", reason: "old" })
+  ]);
+  const res = D.archive(before, "");
+  assert.deepEqual(res.moved, ["DEC-00001", "DEC-00005", "QUE-00001", "QUE-00003"]);
+  const live = D.parse(res.text), old = D.parse(res.archive);
+  assert.deepEqual(live.questions.map((q) => q.code), ["QUE-00002", "QUE-00004"]);
+  assert.deepEqual(live.rows.map((r) => r.code), ["DEC-00002", "DEC-00003", "DEC-00004"]);
+  assert.deepEqual(old.questions.map((q) => q.code), ["QUE-00001", "QUE-00003"]);
+  assert.deepEqual(old.rows.map((r) => r.code), ["DEC-00001", "DEC-00005"]);
+  // Each line moves as it was; the other lines of the decisions file stay.
+  before.split("\n").filter((l) => l.trim().startsWith("{\"code\"")).forEach((l) => {
+    const t = l.trim().replace(/,$/, "");
+    assert.ok(res.text.includes(t) !== res.archive.includes(t), t.slice(0, 30));
+  });
+  assert.deepEqual(findings([{ path: "g/decisions.json", text: res.text }, { path: "g/archive.json", text: res.archive }]), []);
+  // QUE-00002 moves once its open decision turns Decided; the archive grows at the end.
+  const next = D.archive(D.setStatus(res.text, op("DEC-00003", "Decided")).text, res.archive);
+  assert.deepEqual(next.moved, ["QUE-00002"]);
+  assert.deepEqual(D.parse(next.archive).questions.map((q) => q.code), ["QUE-00001", "QUE-00003", "QUE-00002"]);
+  // Nothing final: both texts stay.
+  assert.deepEqual(D.archive(next.text, next.archive), { text: next.text, archive: next.archive, moved: [] });
 });

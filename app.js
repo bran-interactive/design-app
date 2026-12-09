@@ -10,7 +10,7 @@
   const MIME = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
   const IMAGES = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
-  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), path: null, cleanup: null, user: null, userReady: null, dec: { games: [], index: new Map() }, focus: null, pin: null, redraw: null, frame: null };
+  const S = { gh: null, head: null, files: new Map(), bytes: new Map(), path: null, cleanup: null, user: null, userReady: null, dec: { games: [], index: new Map(), tables: [] }, focus: null, pin: null, redraw: null, frame: null };
   const citeCache = new Map();
   let FOLDS = null;
   // The service worker of the earlier version served the live pages: it and its cache go.
@@ -30,15 +30,18 @@
     return u.origin === "https://repo.invalid" ? decodeURIComponent(u.pathname.slice(1)) : null;
   }
   function isDecisions(p) { return /^[^/]+\/decisions\.json$/.test(p); }
+  // The archive of a game: its final items (Removed rows, Answered and Dropped questions).
+  function isArchive(p) { return /^[^/]+\/archive\.json$/.test(p) && S.files.has(gameOf(p) + "/decisions.json"); }
   // The questions page of a game: a view of its decisions.json, with no file of its own.
   function isQuestions(p) { return /^[^/]+\/questions$/.test(p) && S.files.has(gameOf(p) + "/decisions.json"); }
-  function tableOf(p) { return isQuestions(p) ? gameOf(p) + "/decisions.json" : p; }
+  function tableOf(p) { return isQuestions(p) || isArchive(p) ? gameOf(p) + "/decisions.json" : p; }
   function gameOf(p) { const i = p.indexOf("/"); return i < 0 ? "" : p.slice(0, i); }
   function capital(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
   function liveFoldersOf(paths) { return paths.filter((p) => kindOf(p) === "live").map(folderOf); }
   function kindOf(p) {
     if (isDecisions(p)) return "decisions";
     if (isQuestions(p)) return "questions";
+    if (isArchive(p)) return "archive";
     if (name(p) === "index.html" && folderOf(p)) return "live";
     if (name(p) === "GLOSSARY.md") return "glossary";
     const e = ext(p);
@@ -93,14 +96,18 @@
   async function refreshDecisions() {
     const games = [];
     for (const p of [...S.files.keys()].filter(isDecisions).sort()) {
-      let data = null, error = null, text = null;
+      let data = null, error = null, text = null, archive = Decisions.parse("");
+      const ap = gameOf(p) + "/archive.json";
       try { text = await textOf(p); } catch (err) { error = err.message; }
       try { data = text === null ? null : Decisions.parse(text); } catch (err) { data = null; }
-      games.push({ game: gameOf(p), path: p, data, error });
+      try { if (S.files.has(ap)) archive = Decisions.parse(await textOf(ap)); } catch (err) { /* the archive does not parse: check reports it */ }
+      const all = data ? Object.assign({}, data, { rows: data.rows.concat(archive.rows), questions: data.questions.concat(archive.questions) }) : null;
+      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, all, error });
     }
     const index = new Map();
-    games.forEach((g) => { if (g.data) Decisions.views(g.data).concat(Decisions.questions(g.data)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path: g.path, row: r }); }); });
-    S.dec = { games, index };
+    const put = (d, g, path) => Decisions.views(d).concat(Decisions.questions(d)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path, row: r }); });
+    games.forEach((g) => { if (g.data) { put(g.data, g, g.path); put(g.archive, g, g.archivePath); } });
+    S.dec = { games, index, tables: [].concat(...games.filter((g) => g.data).map((g) => [g.data, g.archive])) };
     // data-need: "all", "rows" or "questions", a colon, the game.
     document.querySelectorAll("#files [data-need]").forEach((el) => {
       const v = el.getAttribute("data-need"), k = v.slice(0, v.indexOf(":")), g = games.find((x) => x.game === v.slice(k.length + 1));
@@ -171,7 +178,7 @@
         const base = g + "/";
         const boards = [], pages = [], other = [];
         paths.forEach((p) => {
-          if (!p.startsWith(base) || isDecisions(p) || inLive(p)) return;
+          if (!p.startsWith(base) || isDecisions(p) || isArchive(p) || inLive(p)) return;
           if (p.startsWith(base + "boards/")) boards.push(p);
           else if (p.startsWith(base + "pages/") || (ext(p) === "md" && !p.slice(base.length).includes("/"))) pages.push(p);
           else other.push(p);
@@ -183,6 +190,7 @@
         const gloss = glosses[games.indexOf(g)];
         let inner = "<div class=\"navrow\">" + link(base + "decisions.json", "Decisions") + count("rows") + "</div>" +
           "<div class=\"navrow\">" + link(base + "questions", "Questions") + count("questions") + "</div>";
+        if (S.files.has(base + "archive.json")) inner += link(base + "archive.json", "Archive");
         if (gloss) inner += link(gloss, "Glossary", "gloss");
         inner += lives.map((f) => live(f, capital(f.slice(base.length).replace(/\/$/, "")))).join("");
         if (prototypes.length) inner += fold("pr:" + g, label("Prototypes"), prototypes.map((f) => live(f, capital(f.slice(protos.length).replace(/\/$/, "").replace(/-/g, " ")))).join(""), false);
@@ -240,7 +248,7 @@
     main.innerHTML = "<div class=\"empty\">Loading...</div>";
     try {
       const k = kindOf(p);
-      if (k === "decisions" || k === "questions") await viewDecisions(p, main);
+      if (k === "decisions" || k === "questions" || k === "archive") await viewDecisions(p, main);
       else if (k === "live") await viewLive(p, main);
       else if (k === "page") await viewPage(p, main);
       else if (k === "glossary") await viewGlossary(p, main);
@@ -274,7 +282,7 @@
 
   function decHref(code) {
     const hit = S.dec.index.get(code);
-    return hit ? "#/" + (code.startsWith("QUE-") ? gameOf(hit.path) + "/questions" : hit.path) + "@" + code : null;
+    return hit ? "#/" + (code.startsWith("QUE-") && isDecisions(hit.path) ? gameOf(hit.path) + "/questions" : hit.path) + "@" + code : null;
   }
   // Opens the row or question of a code. The same address again (no hashchange) shows the row again.
   function goTo(code) {
@@ -418,23 +426,72 @@
     tr.classList.add("flash");
   }
 
-  // The decisions page (the rows of decisions.json) or the questions page of a game: view is its path.
+  // The answers a person writes on the questions page, by code: on this device only, until they are copied and cleared.
+  function answersKey() { return "design.answers." + C.repo; }
+  function answers() { try { return JSON.parse(localStorage.getItem(answersKey()) || "{}") || {}; } catch (e) { return {}; } }
+  function keepAnswers(a) { try { localStorage.setItem(answersKey(), JSON.stringify(a)); } catch (e) { /* private mode: the answers stay on the page */ } }
+  // The prompt for an agent: each answered question with its link, and what to do with the answers.
+  function answerPrompt(list, by) {
+    const base = location.origin + location.pathname;
+    return "Answer these questions in the design repo " + C.repo + ". The answers are mine (" + (by || "<handle>") + ").\n" +
+      "For each: read the question (grep its code in <game>/decisions.json), then follow AGENTS.md, \"File a talk\", answer: each fact of the answer = one new Undecided row; the answer text in my words; --by \"agent for " + (by || "<handle>") + "\".\n" +
+      "An answer that says to drop the question: status Dropped, my words as the reason. An answer that is not clear, or that breaks a Decided row: ask me first.\n" +
+      "Then save (AGENTS.md, \"Save\"), and tell me each question with the codes it made.\n\n" +
+      list.map((q) => q.code + " " + base + decHref(q.code) + "\n  - Question: " + q.title + "\n  - Answer: " + q.text.trim().replace(/\r?\n/g, "\n    ")).join("\n\n") + "\n";
+  }
+
+  // The decisions page (the rows of decisions.json), the questions page of a game, or its archive (archive.json, the
+  // final items): view is its path. Links, states and readiness read both files of the game.
   async function viewDecisions(view, main) {
     await refreshDecisions();
     if (S.path !== view) return;
-    const p = tableOf(view), asks = view !== p;
+    const p = tableOf(view), mode = isQuestions(view) ? "questions" : isArchive(view) ? "archive" : "rows", asks = mode === "questions";
     const game = gameOf(p);
-    const heading = esc(capital(game)) + " " + (asks ? "questions" : "decisions");
+    const heading = esc(capital(game)) + " " + (mode === "rows" ? "decisions" : mode);
     const g0 = S.dec.games.find((x) => x.path === p);
     if (!g0 || g0.error || !g0.data) {
       main.innerHTML = "<div class=\"decs\"><div class=\"dec-head\"><h2>" + heading + "</h2></div><p class=\"error\">" + (g0 && g0.error ? "This file could not be read: " + esc(g0.error) : "This file does not parse.") + "</p><p class=\"hint\">Open it again later, or open it on GitHub.</p></div>";
       setTools(p);
       return;
     }
-    setTools(p);
+    const tools = setTools(mode === "archive" ? view : p, asks ? "<button type=\"button\" class=\"ghost\" data-act=\"clear-answers\">Clear answers</button><button type=\"button\" data-act=\"copy-prompt\" title=\"A prompt for an agent with each answer you wrote\"></button>" : "");
     main.innerHTML = "<div class=\"decs\"></div>";
     const box = $(".decs", main);
-    let data = null, cites = null, repo = "", issues = null;
+    let data = null, all = null, cites = null, repo = "", issues = null;
+    // The Open questions of this page with a written answer.
+    const written = () => { const a = answers(); return Decisions.questions(data).filter((q) => q.status === "Open" && (a[q.code] || "").trim()).map((q) => Object.assign({}, q, { text: a[q.code] })); };
+    const syncCopy = () => {
+      if (!asks || !data) return;
+      const n = written().length, b = $("[data-act=copy-prompt]", tools);
+      b.textContent = "Copy prompt" + (n ? " (" + n + ")" : "");
+      b.disabled = !n;
+      $("[data-act=clear-answers]", tools).disabled = !n;
+    };
+    if (asks) {
+      tools.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-act]");
+        if (!b) return;
+        const list = written();
+        if (b.getAttribute("data-act") === "copy-prompt") {
+          signer().then((by) => navigator.clipboard.writeText(answerPrompt(list, by)))
+            .then(() => toast("Copied a prompt with " + list.length + " answer" + (list.length > 1 ? "s" : "") + ". Paste it to an agent; then clear the answers."), (err) => toast("Copy failed: " + err.message));
+        } else if (b.getAttribute("data-act") === "clear-answers" && confirm("Clear the " + list.length + " answers of this page?")) {
+          const a = answers();
+          list.forEach((q) => { delete a[q.code]; });
+          keepAnswers(a);
+          box.querySelectorAll("textarea[data-answer]").forEach((t) => { t.value = ""; });
+          syncCopy();
+        }
+      });
+      box.addEventListener("input", (e) => {
+        const t = e.target.closest("textarea[data-answer]");
+        if (!t) return;
+        const a = answers();
+        if (t.value.trim()) a[t.getAttribute("data-answer")] = t.value; else delete a[t.getAttribute("data-answer")];
+        keepAnswers(a);
+        syncCopy();
+      });
+    }
     const fillCites = () => {
       if (!cites) return;
       box.querySelectorAll("[data-cite]").forEach((td) => {
@@ -451,15 +508,17 @@
     };
     // In code: the score of an agent (0 to 10) and its note, or the state of the earlier rows and their issues. A Removed
     // row shows none: its score is stale.
+    const fileLink = (f) => (repo ? "<a target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "/blob/HEAD/" + esc(f.split("/").map(encodeURIComponent).join("/")) + "\">" + esc(f) + "</a>" : esc(f));
     const inCode = (r) => {
-      if ("codeScore" in r) return esc(r.codeScore === null ? "not checked" : r.codeScore + " / 10") + (r.codeNote ? "<div class=\"hint\">" + decText(r.codeNote) + "</div>" : "");
+      if ("codeScore" in r) return esc(r.codeScore === null ? "not checked" : r.codeScore + " / 10") + (r.codeNote ? "<div class=\"hint\">" + decText(r.codeNote) + "</div>" : "") +
+        (r.codeFiles.length ? "<div class=\"code-files\">" + r.codeFiles.map(fileLink).join("<br>") + "</div>" : "");
       const issues = r.issues.map((n) => repo
         ? "<a target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "/issues/" + encodeURIComponent(n) + "\">#" + esc(n) + "</a>"
         : "#" + esc(n)).join(" ");
       return esc(r.codeState) + (issues ? " " + issues : "");
     };
     const rowHtml = (r) => {
-      const der = Decisions.derived(data, r);
+      const der = Decisions.derived(all, r);
       const codes = (l) => l.map(decLink).join(", ");
       const links = [];
       if (der.from.length) links.push("From " + codes(der.from));
@@ -480,13 +539,13 @@
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(r.code) + "\"><span class=\"hint\">...</span></td></tr>";
     };
     // A question: what helps to answer it; when Answered, the answer, its decisions with their status, and whether it
-    // is settled. No status menu: agents write questions.
+    // is settled. No status menu: agents write questions. An Open question takes an answer of the person, for the prompt.
     const questionHtml = (q) => {
-      const der = Decisions.derived(data, q);
+      const der = Decisions.derived(all, q);
       const links = [];
       if (q.review) links.push("Review " + reviewLink(q.review));
       if (q.status === "Answered") {
-        const r = Decisions.ready(S.dec.games.filter((x) => x.data).map((x) => x.data), q.code);
+        const r = Decisions.ready(S.dec.tables, q.code);
         links.push("Answer: " + decText(q.answer));
         if (q.decisions.length) links.push("Decisions " + q.decisions.map(decChip).join(" "));
         links.push(r.ready ? "<span class=\"settled\">Settled</span>" : "Not settled: " + decText(r.text.replace(/^QUE-\d{5}:?\s*/, "")));
@@ -495,37 +554,43 @@
       if (der.blocks.length) links.push("Blocks " + der.blocks.map(decLink).join(", "));
       return "<tr id=\"dec-" + esc(q.code) + "\" class=\"que\" data-code=\"" + esc(q.code) + "\" data-status=\"" + esc(q.status) + "\">" +
         "<td class=\"c-code\">" + decLink(q.code) + "</td>" +
-        "<td class=\"c-main\"><b>" + esc(q.title) + "</b>" + (q.description ? "<div class=\"desc\">" + decText(q.description) + "</div>" : "") + "</td>" +
+        "<td class=\"c-main\"><b>" + esc(q.title) + "</b>" + (q.description ? "<div class=\"desc\">" + decText(q.description) + "</div>" : "") +
+        (asks && q.status === "Open" ? "<textarea class=\"answer\" rows=\"2\" data-answer=\"" + esc(q.code) + "\" placeholder=\"Your answer\" aria-label=\"Your answer to " + esc(q.code) + "\">" + esc(answers()[q.code] || "") + "</textarea>" : "") + "</td>" +
         "<td class=\"c-status\"><span class=\"chip " + esc(Decisions.statusClass(q.status)) + "\">" + esc(q.status || "no status") + "</span></td>" +
         "<td class=\"c-when\">" + esc(q.at) + " <span class=\"hint\">" + esc(q.by) + "</span></td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(q.code) + "\"></div></td>" +
         "<td class=\"c-cited\" data-label=\"Cited in\" data-cite=\"" + esc(q.code) + "\"><span class=\"hint\">...</span></td></tr>";
     };
-    const thead = asks ? "<thead><tr><th>Code</th><th>Question</th><th>Status</th><th>Changed</th><th>Links</th><th>Cited in</th></tr></thead>"
-      : "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
-    const items = (tp) => (asks ? tp.questions : tp.rows);
-    const counts = (list) => need(asks ? Decisions.attention([], list) : Decisions.attention(list, []));
-    // Questions: Open first, then Answered and Dropped.
-    const table = (tp) => "<table class=\"dec-table" + (asks ? " qs" : "") + "\">" + thead + "<tbody>" + (asks ? tp.questions.map(questionHtml) : tp.rows.map(rowHtml)).join("") + "</tbody></table>";
-    const all = (s) => [].concat(...s.topics.map(items));
+    const Q_HEAD = "<thead><tr><th>Code</th><th>Question</th><th>Status</th><th>Changed</th><th>Links</th><th>Cited in</th></tr></thead>";
+    const R_HEAD = "<thead><tr><th>Code</th><th>Decision</th><th>Status</th><th>Changed</th><th>Links</th><th>In code</th><th>Cited in</th></tr></thead>";
+    const items = (tp) => (mode === "archive" ? tp.questions.concat(tp.rows) : asks ? tp.questions : tp.rows);
+    const counts = (list) => need(asks ? Decisions.attention([], list) : mode === "rows" ? Decisions.attention(list, []) : 0);
+    // Questions: Open first, then Answered and Dropped. The archive: its questions, then its rows.
+    const qTable = (list) => "<table class=\"dec-table qs\">" + Q_HEAD + "<tbody>" + list.map(questionHtml).join("") + "</tbody></table>";
+    const rTable = (list) => "<table class=\"dec-table\">" + R_HEAD + "<tbody>" + list.map(rowHtml).join("") + "</tbody></table>";
+    const table = (tp) => (mode === "archive" ? (tp.questions.length ? qTable(tp.questions) : "") + (tp.rows.length ? rTable(tp.rows) : "") : asks ? qTable(tp.questions) : rTable(tp.rows));
+    const inArea = (s) => [].concat(...s.topics.map(items));
     const draw = (focus) => {
       const g = S.dec.games.find((x) => x.path === p);
       if (!g || !g.data) return;
       data = g.data;
+      all = g.all;
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
-      const secs = Decisions.sections(data).map((s) => Object.assign({}, s, { topics: s.topics.filter((tp) => items(tp).length) })).filter((s) => s.topics.length);
-      const bad = Decisions.unreadable(data);
+      const shown = mode === "archive" ? Object.assign({}, data, { rows: g.archive.rows, questions: g.archive.questions }) : data;
+      const secs = Decisions.sections(shown).map((s) => Object.assign({}, s, { topics: s.topics.filter((tp) => items(tp).length) })).filter((s) => s.topics.length);
+      const bad = Decisions.unreadable(shown);
       box.innerHTML = "<div class=\"dec-head\"><h2>" + heading + "</h2>" + counts(asks ? Decisions.questions(data) : Decisions.views(data)) +
         (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") +
         "<span class=\"grow\"></span>" + allButton(".decs") + "</div>" +
         (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable items</span><span class=\"count\">" + bad.length + "</span>",
           bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable item</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
-          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts(all(s)),
+          "<span class=\"label\">" + esc(s.area || "No area") + "</span>" + counts(inArea(s)),
           (s.flat ? s.topics.map(table).join("") : s.topics.map((tp) => fold("dt:" + p + ":" + s.area + ":" + tp.topic,
             "<span class=\"label\">" + esc(tp.topic || "No topic") + "</span>" + counts(items(tp)), table(tp), false, "dec-topic")).join("")),
-          false, "dec-area")).join("") : "<p class=\"empty\">" + (asks ? "No questions yet." : "No decisions yet.") + "</p>");
+          false, "dec-area")).join("") : "<p class=\"empty\">" + (asks ? "No questions yet." : mode === "archive" ? "Nothing in the archive yet." : "No decisions yet.") + "</p>");
       syncAll();
+      syncCopy();
       fillCites();
       fillIssues();
       if (focus) focusDecision(focus);
@@ -568,7 +633,7 @@
     }));
     const find = (w) => forms.get(w.toLowerCase()) || null;
     // A term needs action until each of its codes is ready: a row Decided, a question settled.
-    const tables = S.dec.games.filter((g) => g.data).map((g) => g.data);
+    const tables = S.dec.tables;
     const open = (x) => !x.codes.length || x.codes.some((c) => !Decisions.ready(tables, c).ready);
     const cell = (cls, label, html) => "<td class=\"" + cls + "\"" + (label ? " data-label=\"" + label + "\"" : "") + ">" + html + "</td>";
     const termRow = (x) => "<tr data-at=\"" + x.line + "\">" + cell("g-term", "", esc(x.name)) + cell("g-def", "Definition", glossInline(x.definition, find)) +
@@ -633,7 +698,8 @@
     try { return await lookupUser(); } catch (err) { return null; }
   }
 
-  // One status change, saved at once on the newest file; then the view shows the commit of the save.
+  // One status change, saved at once on the newest file; the items that turn final move to the archive in the same
+  // commit. Then the view shows the commit of the save.
   async function setStatus(p, op) {
     const by = await signer();
     if (!by) throw new Error("Your GitHub name is not known yet. Try again in a moment.");
@@ -641,8 +707,9 @@
     op.at = Decisions.stamp();
     const res = await Save.saveStatus(S.gh, p, op, (c) => S.dec.index.has(c));
     if (res.head) await loadTree(res.head);
-    if (S.redraw && S.path === p) S.redraw(op.code);
-    toast("Saved: " + op.code + " " + op.to + (res.changed.length > 1 ? "; Removed: " + res.changed.slice(1).join(", ") : "") + (res.head ? " (" + res.head.commit.slice(0, 7) + ")." : "."));
+    if (S.redraw && S.path === p) S.redraw(res.moved.includes(op.code) ? null : op.code);
+    toast("Saved: " + op.code + " " + op.to + (res.changed.length > 1 ? "; Removed: " + res.changed.slice(1).join(", ") : "") +
+      (res.moved.length ? "; to the archive: " + res.moved.join(", ") : "") + (res.head ? " (" + res.head.commit.slice(0, 7) + ")." : "."));
   }
 
   // The replaces list of one row, saved at once on the newest file. Its status, at and by stay.

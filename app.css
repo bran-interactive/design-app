@@ -149,6 +149,9 @@ a.dec-chip, span.dec-chip { padding: 0 6px; border-radius: 4px; font-size: .9em;
 .dec-table .c-code { white-space: nowrap; }
 .dec-table .c-main { min-width: 220px; }
 .dec-table .desc { white-space: pre-wrap; color: #c9c7c2; margin-top: 2px; }
+.dec-table textarea.answer { display: block; width: 100%; margin-top: 6px; font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); resize: vertical; }
+.dec-table textarea.answer:focus { outline: none; border-color: var(--accent); }
+.dec-table .code-files { font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
 .dec-table .c-when { font-size: 13px; }
 .dec-table .c-links, .dec-table .c-state, .dec-table .c-cited { font-size: 13px; }
 .dec-table tr[data-status="Removed"] .c-main { color: var(--muted); }

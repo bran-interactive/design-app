@@ -7,7 +7,7 @@ const { spawnSync } = require("node:child_process");
 
 const TOOL = path.join(__dirname, "table.js");
 const AT = "2026-12-01 08:23";
-const fact = (code, extra) => Object.assign({ code, title: "Fact " + code, description: "A fact.", area: "Area", topic: "One", status: "Undecided", at: AT, by: "someone", replaces: [], blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "" }, extra);
+const fact = (code, extra) => Object.assign({ code, title: "Fact " + code, description: "A fact.", area: "Area", topic: "One", status: "Undecided", at: AT, by: "someone", replaces: [], blockedBy: [], review: "", reason: "", codeScore: null, codeChecked: "", codeNote: "", codeFiles: [] }, extra);
 const list = (l) => l.length ? "[\n" + l.map((x) => "    " + JSON.stringify(x)).join(",\n") + "\n  ]" : "[]";
 const table = (rows, questions) => "{\n  \"codeRepo\": \"o/r\",\n  \"areas\": " + list([{ name: "Area", topics: ["One", "Two"] }]) + ",\n" +
   (questions ? "  \"questions\": " + list(questions) + ",\n" : "") + "  \"rows\": " + list(rows) + "\n}\n";
@@ -25,7 +25,7 @@ function run(root, args, cwd) {
   const r = spawnSync(process.execPath, [TOOL].concat(args, cwd ? [] : ["--repo", root]), { cwd: cwd || os.tmpdir(), encoding: "utf8" });
   return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
 }
-const read = (root, game) => JSON.parse(fs.readFileSync(path.join(root, game, "decisions.json"), "utf8"));
+const read = (root, game, name) => JSON.parse(fs.readFileSync(path.join(root, game, name || "decisions.json"), "utf8"));
 const BY = ["--by", "agent for tester"];
 
 test("ask, answer, decide, replace: ready follows; check stays clean after each write", () => {
@@ -58,20 +58,27 @@ test("ask, answer, decide, replace: ready follows; check stays clean after each 
 
   assert.deepEqual(run(root, ["ready", "QUE-00001"]), { code: 1, out: "QUE-00001: DEC-00006 is Undecided, DEC-00007 is Undecided", err: "" });
 
-  for (const c of ["DEC-00006", "DEC-00007"]) {
+  // The second Decided settles QUE-00001: it moves to the archive.
+  for (const [c, out] of [["DEC-00006", [ "DEC-00006 Decided"]], ["DEC-00007", ["DEC-00007 Decided", "Moved to alpha/archive.json: QUE-00001"]]]) {
     const s = run(root, ["status", c, "Decided"].concat(BY));
     assert.equal(s.code, 0, s.err);
-    assert.equal(s.out, c + " Decided");
+    assert.deepEqual(s.out.split(/\r?\n/), out);
     clean();
   }
+  assert.deepEqual(read(root, "alpha").questions, []);
+  assert.deepEqual(read(root, "alpha", "archive.json").questions.map((x) => [x.code, x.status]), [["QUE-00001", "Answered"]]);
   assert.deepEqual(run(root, ["ready", "QUE-00001,DEC-00001"]), { code: 0, out: "QUE-00001 is settled\nDEC-00001 is Decided", err: "" });
 
   const add = run(root, ["add", "--game", "alpha", "--area", "Area", "--topic", "Two", "--title", "Inner doors are green", "--description", "Each door inside is green.", "--replaces", "DEC-00007"].concat(BY));
   assert.deepEqual([add.code, add.out], [0, "DEC-00008"]);
   clean();
   const dec = run(root, ["status", "DEC-00008", "Decided"].concat(BY));
-  assert.deepEqual([dec.code, dec.out.split(/\r?\n/)], [0, ["DEC-00008 Decided", "DEC-00007 Removed: replaced by DEC-00008"]]);
+  assert.deepEqual([dec.code, dec.out.split(/\r?\n/)], [0, ["DEC-00008 Decided", "DEC-00007 Removed: replaced by DEC-00008", "Moved to alpha/archive.json: DEC-00007"]]);
   clean();
+  assert.deepEqual(read(root, "alpha").rows.map((r) => r.code), ["DEC-00001", "DEC-00002", "DEC-00006", "DEC-00008"]);
+  assert.deepEqual(read(root, "alpha", "archive.json").rows.map((r) => [r.code, r.status, r.reason]), [["DEC-00007", "Removed", "replaced by DEC-00008"]]);
+  assert.match(run(root, ["status", "DEC-00007", "Undecided"].concat(BY)).err, /DEC-00007 is in alpha\/archive\.json: it is final/);
+  assert.equal(run(root, ["add", "--game", "alpha", "--area", "Area", "--topic", "Two", "--title", "Doors are wide", "--description", "Each door is wide."].concat(BY)).out, "DEC-00009");
   const ready = run(root, ["ready", "QUE-00001", "DEC-00007"]);
   assert.deepEqual([ready.code, ready.out.split(/\r?\n/)], [0, ["QUE-00001 is settled", "DEC-00007 is ready: replaced by DEC-00008 (Decided); read that row"]]);
 });
@@ -88,7 +95,7 @@ test("answer from flags, drop a question, Blocked by a question; wrong use exits
 
   const ans = run(root, ["answer", "QUE-00001", "--answer", "Two", "--title", "A room has two doors", "--description", "Each room has two doors."].concat(BY));
   assert.deepEqual([ans.code, ans.out], [0, "DEC-00006"]);
-  assert.equal(run(root, ["status", "QUE-00002", "Dropped", "--reason", "Not in the game"].concat(BY)).out, "QUE-00002 Dropped");
+  assert.equal(run(root, ["status", "QUE-00002", "Dropped", "--reason", "Not in the game"].concat(BY)).out, "QUE-00002 Dropped\nMoved to beta/archive.json: QUE-00002");
   assert.equal(run(root, ["check"]).code, 0);
 
   const before = fs.readFileSync(path.join(root, "beta", "decisions.json"), "utf8");
@@ -96,7 +103,8 @@ test("answer from flags, drop a question, Blocked by a question; wrong use exits
     [["ask", "--game", "beta", "--area", "Area", "--title", "No mark", "--description", "x"].concat(BY), 1, /title of a question ends with \?/],
     [["add", "--game", "beta", "--area", "Area", "--topic", "One", "--title", "Red or blue?", "--description", "x"].concat(BY), 1, /a decision is a fact/],
     [["answer", "QUE-00001", "--answer", "Again", "--title", "T", "--description", "x"].concat(BY), 1, /is Answered/],
-    [["status", "QUE-00002", "Answered"].concat(BY), 1, /answer QUE-00002/],
+    [["status", "QUE-00001", "Answered"].concat(BY), 1, /answer QUE-00001/],
+    [["status", "QUE-00002", "Dropped", "--reason", "x"].concat(BY), 1, /QUE-00002 is in beta\/archive\.json: it is final/],
     [["status", "DEC-00006", "Proposed"].concat(BY), 1, /not a status/],
     [["status", "DEC-00006", "Decided"], 2, /--by/],
     [["ask", "--game", "gamma"].concat(BY), 2, /Games: alpha, beta/],
@@ -113,6 +121,26 @@ test("answer from flags, drop a question, Blocked by a question; wrong use exits
   assert.equal(fs.readFileSync(path.join(root, "beta", "decisions.json"), "utf8"), before);
   assert.equal(run(path.join(os.tmpdir(), "no-such-repo-here"), ["check"]).code, 2);
   assert.match(run(root, ["--help"]).out, /node table\.js ready --issue/);
+});
+
+test("archive moves the final items of each game; check finds one left behind, and a current item in an archive", () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "alpha", "decisions.json"), table([fact("DEC-00001", { status: "Decided" }), fact("DEC-00002", { status: "Removed", reason: "old" }), fact("DEC-00003")],
+    [{ code: "QUE-00001", title: "Red?", description: "", area: "Area", topic: "One", status: "Dropped", at: AT, by: "x", answer: "", decisions: [], reason: "no", review: "" }]));
+  const found = run(root, ["check"]);
+  assert.equal(found.code, 1);
+  assert.deepEqual(found.out.split(/\r?\n/), ["alpha/decisions.json: QUE-00001: is final: move it to alpha/archive.json with: node table.js archive", "alpha/decisions.json: DEC-00002: is final: move it to alpha/archive.json with: node table.js archive"]);
+  assert.deepEqual(run(root, ["archive"]), { code: 0, out: "Moved to alpha/archive.json: DEC-00002, QUE-00001", err: "" });
+  assert.deepEqual(read(root, "alpha").rows.map((r) => r.code), ["DEC-00001", "DEC-00003"]);
+  assert.equal(fs.existsSync(path.join(root, "beta", "archive.json")), false);
+  assert.equal(run(root, ["check"]).code, 0);
+  assert.deepEqual(run(root, ["archive"]), { code: 0, out: "", err: "" });
+  // The codes of the archive count: the next code, a block by an archived code, ready.
+  assert.equal(run(root, ["ask", "--game", "alpha", "--area", "Area", "--topic", "One", "--title", "Blue?", "--description", "x"].concat(BY)).out, "QUE-00002");
+  assert.equal(run(root, ["status", "DEC-00003", "Blocked", "--blocked-by", "DEC-00002"].concat(BY)).code, 0);
+  assert.equal(run(root, ["ready", "DEC-00002"]).out, "DEC-00002 is Removed: old");
+  fs.writeFileSync(path.join(root, "beta", "archive.json"), table([fact("DEC-00009")]));
+  assert.match(run(root, ["check"]).out, /beta\/archive\.json: DEC-00009: is Undecided: an archive holds only final items/);
 });
 
 test("check: one failing case for each rule", () => {
