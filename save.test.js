@@ -60,7 +60,7 @@ const gh = () => new GitHub("t0ken", "o/r", "main");
 
 test("a status change reads the newest files and writes one commit; a row that turns final moves to the archive in it", async () => {
   const repo = fakeRepo({ "g/decisions.json": decisions([rowLine("DEC-00001"), rowLine("DEC-00002", { replaces: ["DEC-00001"] })]) });
-  const res = await Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00002", to: "Decided", by: "me", at: AT });
+  const res = await Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00002", to: "Decided" }], "me", AT);
   assert.deepEqual(res.head, { commit: "new0", tree: "tree0" });
   assert.equal(repo.head, "new0");
   assert.deepEqual([res.changed, res.moved], [["DEC-00002", "DEC-00001"], ["DEC-00001"]]);
@@ -71,10 +71,10 @@ test("a status change reads the newest files and writes one commit; a row that t
   const old = JSON.parse(repo.files["g/archive.json"]).rows;
   assert.deepEqual([old[0].title, old[0].status, old[0].reason], ["Row é DEC-00001", "Removed", "replaced by DEC-00002"]);
   // An archive that is there grows; nothing moves: only the decisions file.
-  await Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00002", to: "Removed", reason: "gone", by: "me", at: AT });
+  await Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00002", to: "Removed", reason: "gone" }], "me", AT);
   assert.deepEqual(JSON.parse(repo.files["g/archive.json"]).rows.map((r) => r.code), ["DEC-00001", "DEC-00002"]);
   repo.set("g/decisions.json", decisions([rowLine("DEC-00003")]));
-  await Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00003", to: "Review", review: "x", by: "me", at: AT });
+  await Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00003", to: "Review", review: "x" }], "me", AT);
   assert.deepEqual(repo.writes[2].paths, ["g/decisions.json"]);
   assert.equal(repo.writes[2].message, "Save: DEC-00003 Review\n");
 });
@@ -84,7 +84,7 @@ test("a conflict answer: the save reads again, applies the one change to the new
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002")]) }, (n, state) => {
     if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Decided", by: "other" })));
   });
-  const res = await Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Review", review: "pages/x.md", by: "me", at: AT });
+  const res = await Save.saveOps(gh(), [{ path, code: "DEC-00002", to: "Review", review: "pages/x.md" }], "me", AT);
   assert.equal(repo.reads, 2);
   assert.equal(repo.writes.length, 1);
   assert.deepEqual(res.head, { commit: "new1", tree: "tree1" });
@@ -98,7 +98,7 @@ test("a rule that the newer text breaks stops the save with a plain error and no
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001")]) }, (n, state) => {
     state.set(path, state.files[path].replace("\"Undecided\"", "\"Decided\""));
   });
-  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00001", to: "Review", review: "x", by: "me", at: AT }), /Decided\. Only a change to Removed/);
+  await assert.rejects(Save.saveOps(gh(), [{ path, code: "DEC-00001", to: "Review", review: "x" }], "me", AT), /Decided\. Only a change to Removed/);
   assert.equal(repo.writes.length, 0);
 });
 
@@ -107,14 +107,14 @@ test("conflict answers each time: a bounded number of tries, then a plain error"
   const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002")]) }, (n, state) => {
     state.set(path, state.files[path].replace(/"by":"[^"]*"/, "\"by\":\"other" + n + "\""));
   });
-  await assert.rejects(Save.saveStatus(gh(), path, { code: "DEC-00002", to: "Decided", by: "me", at: AT }), /Other saves came in/);
+  await assert.rejects(Save.saveOps(gh(), [{ path, code: "DEC-00002", to: "Decided" }], "me", AT), /Other saves came in/);
   assert.equal(repo.reads, 4);
   assert.equal(repo.writes.length, 0);
 });
 
 test("an error that is not a conflict stops at once", async () => {
   const repo = fakeRepo({});
-  await assert.rejects(Save.saveStatus(gh(), "g/decisions.json", { code: "DEC-00001", to: "Decided", by: "me", at: AT }), /g\/decisions\.json is not in the repo/);
+  await assert.rejects(Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00001", to: "Decided" }], "me", AT), /g\/decisions\.json is not in the repo/);
   assert.equal(repo.reads, 1);
   await assert.rejects(Save.saveBoard(gh(), "g/b.excalidraw", "{}", "{}"), /404/);
 });
@@ -169,15 +169,31 @@ test("a board save with a conflict answer merges with the newer board and writes
   assert.equal(res.text, repo.files[path]);
 });
 
-test("replaces saves through the same read, apply and write, with a conflict answer in between", async () => {
-  const path = "g/decisions.json";
-  const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002"), rowLine("DEC-00003")]) }, (n, state) => {
-    if (n === 0) state.set(path, state.files[path].replace(rowLine("DEC-00001"), rowLine("DEC-00001", { status: "Decided", by: "other" })));
+test("the unsaved changes of two games go in one commit, in their order; a replaces list before Decided gives its cascade", async () => {
+  const a = "a/decisions.json", b = "b/decisions.json";
+  const repo = fakeRepo({ [a]: decisions([rowLine("DEC-00001"), rowLine("DEC-00002"), rowLine("DEC-00003")]), [b]: decisions([rowLine("DEC-00004")]) }, (n, state) => {
+    if (n === 0) state.set(a, state.files[a].replace(rowLine("DEC-00002"), rowLine("DEC-00002", { by: "other" })));
   });
-  const res = await Save.saveReplaces(gh(), path, { code: "DEC-00003", replaces: ["DEC-00001", "DEC-00002"] });
-  assert.equal(repo.reads, 2);
-  assert.deepEqual(res.head, { commit: "c1", tree: "t1" });
-  assert.equal(repo.writes[0].message, "Save: DEC-00003 replaces DEC-00001, DEC-00002\n");
-  const rows = JSON.parse(repo.files[path]).rows;
-  assert.deepEqual([rows[0].by, rows[2].replaces, rows[2].by, rows[2].at], ["other", ["DEC-00001", "DEC-00002"], "y", "x"]);
+  const ops = [
+    { path: a, code: "DEC-00003", replaces: ["DEC-00001"] },
+    { path: b, code: "DEC-00004", to: "Blocked", blockedBy: ["DEC-00002"] },
+    { path: a, code: "DEC-00003", to: "Decided" },
+    { path: a, code: "DEC-00002", to: "Review", review: "pages/x.md" }
+  ];
+  const res = await Save.saveOps(gh(), ops, "me", AT, (c) => c === "DEC-00002");
+  assert.equal(repo.writes.length, 1);
+  assert.deepEqual(repo.writes[0].paths, [a, "a/archive.json", b]);
+  assert.equal(repo.writes[0].message, "Save: 4 decision changes\n\n- DEC-00003 replaces DEC-00001\n- DEC-00004 Blocked\n- DEC-00003 Decided\n- DEC-00002 Review\n- DEC-00001 Removed: replaced by DEC-00003\n- Moved to a/archive.json: DEC-00001\n");
+  assert.deepEqual([res.changed, res.moved], [["DEC-00003", "DEC-00001", "DEC-00002", "DEC-00004"], ["DEC-00001"]]);
+  const rows = JSON.parse(repo.files[a]).rows;
+  assert.deepEqual(rows.map((r) => [r.code, r.status, r.by]), [["DEC-00002", "Review", "me"], ["DEC-00003", "Decided", "me"]]);
+  assert.deepEqual(JSON.parse(repo.files[b]).rows[0].blockedBy, ["DEC-00002"]);
+});
+
+test("no change: no commit", async () => {
+  const path = "g/decisions.json";
+  const repo = fakeRepo({ [path]: decisions([rowLine("DEC-00001")]) });
+  const res = await Save.saveOps(gh(), [{ path, code: "DEC-00001", replaces: [] }], "me", AT);
+  assert.equal(res.head, null);
+  assert.equal(repo.writes.length, 0);
 });

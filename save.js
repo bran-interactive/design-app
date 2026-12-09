@@ -1,4 +1,4 @@
-// The two writes of the app: a status change and a board. Each reads the newest file, makes its change on that text and
+// The two writes of the app: the decision changes and a board. Each reads the newest file, makes its change on that text and
 // writes it with the sha it read; when another save came first (409), it reads and changes again. No DOM: the tests load it.
 (function (root) {
   const D = typeof module === "object" && module.exports ? require("./decisions.js") : root.Decisions;
@@ -20,35 +20,39 @@
     throw new Error("Other saves came in at the same time. Try again.");
   }
 
-  // op: see Decisions.setStatus. exists(code): a row of another decisions file. The items that turn final move to the
-  // archive.json of the game in the same commit. Returns { head, text, changed, moved }.
-  async function saveStatus(gh, path, op, exists) {
-    const archivePath = path.replace(/[^/]*$/, "archive.json");
+  // The unsaved decision changes of a person, in one commit on the newest files. ops: [{ path, code, to | replaces, ... }]
+  // (see Decisions.applyOps), of one or more decisions files. exists(code): a row of another decisions file. The items
+  // that turn final move to the archive.json of their game in the same commit. Returns { head, changed, moved }; head
+  // null when nothing changed. One op that a rule forbids stops the save, and nothing is written.
+  async function saveOps(gh, ops, by, at, exists) {
+    const paths = [...new Set(ops.map((op) => op.path))];
     for (let n = 0; n < TRIES; n++) {
       const head = await gh.head();
-      const live = await gh.fileAt(path, head.commit);
-      if (!live) throw new Error(path + " is not in the repo.");
-      const old = await gh.fileAt(archivePath, head.commit);
-      const res = D.setStatus(live.text, op, exists);
-      const mv = D.archive(res.text, old ? old.text : "");
-      const notes = res.changed.slice(1).map((c) => "- " + c + " Removed: replaced by " + op.code + "\n").join("") +
-        (mv.moved.length ? "- Moved to " + archivePath + ": " + mv.moved.join(", ") + "\n" : "");
-      const files = [{ path, text: mv.text }].concat(mv.moved.length ? [{ path: archivePath, text: mv.archive }] : []);
+      const files = [], changed = [], moved = [], notes = [];
+      for (const path of paths) {
+        const archivePath = path.replace(/[^/]*$/, "archive.json");
+        const live = await gh.fileAt(path, head.commit);
+        if (!live) throw new Error(path + " is not in the repo.");
+        const old = await gh.fileAt(archivePath, head.commit);
+        const res = D.applyOps(live.text, ops.filter((op) => op.path === path), by, at, exists);
+        const mv = D.archive(res.text, old ? old.text : "");
+        if (mv.text !== live.text) files.push({ path, text: mv.text });
+        if (mv.moved.length) files.push({ path: archivePath, text: mv.archive });
+        changed.push(...res.changed);
+        moved.push(...mv.moved);
+        notes.push(...res.notes, ...(mv.moved.length ? ["Moved to " + archivePath + ": " + mv.moved.join(", ")] : []));
+      }
+      if (!files.length) return { head: null, changed, moved };
+      const labels = ops.map(D.opLabel);
+      const lines = (labels.length > 1 ? labels : []).concat(notes).map((l) => "- " + l + "\n").join("");
+      const title = labels.length > 1 ? labels.length + " decision changes" : labels[0];
       try {
-        return { head: await gh.putFiles(files, head, "Save: " + op.code + " " + op.to + "\n" + (notes ? "\n" + notes : "")), text: mv.text, changed: res.changed, moved: mv.moved };
+        return { head: await gh.putFiles(files, head, "Save: " + title + "\n" + (lines ? "\n" + lines : "")), changed, moved };
       } catch (err) {
         if (err.status !== 409) throw err;
       }
     }
     throw new Error("Other saves came in at the same time. Try again.");
-  }
-
-  // op: { code, replaces: [codes] }; see Decisions.setReplaces.
-  function saveReplaces(gh, path, op) {
-    return write(gh, path, (text) => {
-      const res = D.setReplaces(text, op);
-      return { text: res.text, changed: res.changed, replaces: res.replaces, message: "Save: " + op.code + " replaces " + (res.replaces.length ? res.replaces.join(", ") : "nothing") + "\n" };
-    });
   }
 
   // The board as mine, with each change of theirs since base: both element lists by id, the higher version of each
@@ -83,7 +87,7 @@
     return write(gh, path, (text) => ({ text: mergeBoard(base, text, mine), message: "Save: board " + path + "\n" }));
   }
 
-  const api = { saveStatus, saveReplaces, saveBoard, mergeBoard };
+  const api = { saveOps, saveBoard, mergeBoard };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Save = api;
 })(this);

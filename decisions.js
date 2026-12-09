@@ -226,6 +226,23 @@
     return Object.assign(change(text, [{ code: row.code, set: { replaces: codes } }]), { replaces: codes });
   }
 
+  // The unsaved changes of a person on the text of one decisions file, in their order: a status change (op.to, see
+  // setStatus) or a replaces list (op.replaces). Each status change takes by and at. Returns { text, changed: [codes],
+  // notes: [texts of the cascade] }. Throws at the first op that a rule forbids.
+  function applyOps(text, ops, by, at, exists) {
+    let out = text;
+    const changed = [], notes = [];
+    ops.forEach((op) => {
+      const res = "to" in op ? setStatus(out, Object.assign({}, op, { by, at }), exists) : setReplaces(out, op);
+      out = res.text;
+      res.changed.forEach((c) => { if (!changed.includes(c)) changed.push(c); });
+      if ("to" in op) res.changed.slice(1).forEach((c) => notes.push(c + " Removed: replaced by " + op.code));
+    });
+    return { text: out, changed, notes };
+  }
+  // The label of an op: "DEC-00001 Decided" or "DEC-00001 replaces DEC-00002".
+  function opLabel(op) { return op.code + ("to" in op ? " " + op.to : " replaces " + (op.replaces.length ? op.replaces.join(", ") : "nothing")); }
+
   function rowOf(data, code) {
     const raw = find(data, code);
     if (!raw) fail(data.rows.some((r) => isObj(r) && r.code === code) ? code + " is an unreadable row. It does not change in the app." : code + " is not a row of this table.");
@@ -630,7 +647,7 @@
 
   const api = {
     STATUSES, Q_STATUSES, parse, stamp, codeNum, codesIn, statusClass, readable, views, readableQuestion, questions, unreadable,
-    setStatus, setReplaces, addRow, ask, answer, drop, archive, nextCode, check, ready, blockedByCodes,
+    setStatus, setReplaces, applyOps, opLabel, addRow, ask, answer, drop, archive, nextCode, check, ready, blockedByCodes,
     targets, needs, sortRows, sortQuestions, attention, sections, search, derived
   };
   if (typeof module === "object" && module.exports) module.exports = api;
