@@ -2,6 +2,7 @@
 // writes it with the sha it read; when another save came first (409), it reads and changes again. No DOM: the tests load it.
 (function (root) {
   const D = typeof module === "object" && module.exports ? require("./decisions.js") : root.Decisions;
+  const E = typeof module === "object" && module.exports ? require("./evidence.js") : root.Evidence;
   const TRIES = 4;
 
   // change(text) -> { text, message, ... }. Returns that result with head: the { commit, tree } of the save, or null
@@ -36,6 +37,11 @@
         const old = await gh.fileAt(archivePath, head.commit);
         const res = D.applyOps(live.text, ops.filter((op) => op.path === path), by, at, exists);
         const mv = D.archive(res.text, old ? old.text : "");
+        const claims = await gh.fileAt(path.replace(/[^/]*$/, "claims.json"), head.commit);
+        if (claims) {
+          const values = await gh.fileAt(path.replace(/[^/]*$/, "workbench/values.js"), head.commit);
+          E.inputs(D.parse(mv.text).rows, claims.text, values ? values.text : "");
+        }
         if (mv.text !== live.text) files.push({ path, text: mv.text });
         if (mv.moved.length) files.push({ path: archivePath, text: mv.archive });
         changed.push(...res.changed);

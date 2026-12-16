@@ -5,6 +5,8 @@ const path = require("path");
 const { execFileSync } = require("child_process");
 const D = require("./decisions.js");
 const G = require("./glossary.js");
+const E = require("./evidence.js");
+const crypto = require("node:crypto");
 
 const HELP = `Usage: node table.js <command> [options] [--repo <path>]
 The repo: the design repo with <game>/decisions.json (default: the current folder). Text with spaces goes in quotes.
@@ -16,6 +18,8 @@ A text with " or $ goes through --file (ask, add, answer): a JSON file with the 
 check    Check each */decisions.json and */archive.json against the rules, and that each glossary term and each state cell
          (<td class="state">) of a game has known codes. Exit 0 clean, 1 findings.
          node table.js check
+evidence Validate and copy one report to the private game folder. Use the report from a clean game commit.
+         node table.js evidence --game <game> --file <report.json>
 ask      Add an Open question. Prints its code.
          node table.js ask --game <game> --area "Area" --topic "Topic" --title "Which X does Y have?" --description "Option A: ... Option B: ..." [--review <link>] --by "agent for <handle>"
          node table.js ask --file question.json --by "agent for <handle>"
@@ -114,10 +118,29 @@ function fileOf(repo, code) {
   throw new Stop(code + " is not in a decisions table of " + repo.root + ".", 1);
 }
 
+function sidecar(f, name) {
+  const file = path.join(path.dirname(f.full), name);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+}
+function inspect(f, evidence) {
+  const text = sidecar(f, "claims.json");
+  if (text === null && evidence === null) return null;
+  if (text === null) throw new Error("Add claims.json before you import evidence.");
+  const values = sidecar(f, "workbench/values.js") || "";
+  const source = E.inputs(D.parse(f.text).rows, text, values);
+  const hash = crypto.createHash("sha256").update(JSON.stringify(source)).digest("hex");
+  return E.inspect(source, evidence, hash);
+}
+
 // The write of a command on a decisions file, then the move of each item that turned final to the archive.
 function write(f, run) {
   let res, moved;
   try { res = run(f.text); moved = D.archive(res.text, f.archive.text); } catch (err) { throw err instanceof Stop ? err : new Stop(err.message, 1); }
+  const claims = sidecar(f, "claims.json");
+  if (claims !== null) {
+    try { E.inputs(D.parse(moved.text).rows, claims, sidecar(f, "workbench/values.js") || ""); }
+    catch (err) { throw new Stop(err.message, 1); }
+  }
   // The archive first: when its write fails, the decisions file stays as it was and no item is lost.
   if (moved.moved.length) fs.writeFileSync(f.archive.full, moved.archive);
   fs.writeFileSync(f.full, moved.text);
@@ -152,10 +175,32 @@ function pageFindings(repo) {
 }
 
 const commands = {
+  evidence(a) {
+    take(a, ["game", "file"]);
+    const f = gameFile(repoOf(a), must(a, "game")), file = must(a, "file");
+    let result;
+    try { result = inspect(f, fs.readFileSync(file, "utf8")); }
+    catch (err) { throw new Stop(err.message, 1); }
+    if (result.stale) throw new Stop("Stale evidence. Check the design inputs and run on a clean game commit.", 1);
+    const target = path.join(path.dirname(f.full), "evidence.json");
+    const tmp = target + "." + crypto.randomUUID() + ".tmp";
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(result.report, null, 2) + "\n", { flag: "wx" });
+      fs.renameSync(tmp, target);
+    } finally { fs.rmSync(tmp, { force: true }); }
+    console.log(f.game + "/evidence.json at " + result.report.gameCommit + " (" + result.report.claims.length + " of " + result.count + " claims in the report).");
+    return 0;
+  },
   check(a) {
     take(a, []);
     const repo = repoOf(a);
     const found = D.check(allFiles(repo).map((f) => ({ path: f.path, text: f.text }))).concat(pageFindings(repo));
+    for (const f of repo.files) {
+      try {
+        const result = inspect(f, sidecar(f, "evidence.json"));
+        if (result && result.stale) console.warn(f.game + "/evidence.json is stale. Import a new report.");
+      } catch (err) { found.push({ path: f.game, code: "contracts", text: err.message }); }
+    }
     found.forEach((x) => console.log(x.path + ": " + x.code + ": " + x.text));
     if (found.length) return 1;
     console.log("No findings in " + allFiles(repo).map((f) => f.path).join(", ") + ".");

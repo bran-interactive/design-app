@@ -103,7 +103,12 @@
       // No archive file: an empty archive. An archive that cannot be read or parsed: the Archive page shows the error.
       try { if (S.files.has(ap)) archive = Decisions.parse(await textOf(ap)); } catch (err) { archiveError = err.message; }
       const all = data ? Object.assign({}, data, { rows: data.rows.concat(archive.rows), questions: data.questions.concat(archive.questions) }) : null;
-      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, error, text, preview: data, allPreview: all, pending: new Set(), errors: [] });
+      let evidence = null;
+      if (data) {
+        try { evidence = await Evidence.load(text, (name) => textOf(gameOf(p) + "/" + name)); }
+        catch (err) { evidence = { error: err.message }; }
+      }
+      games.push({ game: gameOf(p), path: p, archivePath: ap, data, archive, archiveError, all, error, text, evidence, preview: data, allPreview: all, pending: new Set(), errors: [] });
     }
     const index = new Map();
     const put = (d, g, path) => Decisions.views(d).concat(Decisions.questions(d)).forEach((r) => { if (!index.has(r.code)) index.set(r.code, { game: g.game, path, row: r }); });
@@ -577,10 +582,50 @@
         el.innerHTML = l.length ? "Waiting issues " + l.map((i) => "<a target=\"_blank\" rel=\"noopener\" href=\"" + esc(i.url) + "\" title=\"" + esc(i.title) + "\">" + esc(i.label) + "</a>").join(" ") : "";
       });
     };
-    // In code: the score of an agent (0 to 10) and its note, or the state of the earlier rows and their issues. A Removed
-    // row shows none: its score is stale.
+    // Scores are available only in projects that have no claims file.
+    let evidence = null;
+    const evidenceHeader = () => {
+      if (mode !== "rows" || !evidence) return "";
+      if (evidence.error) return '<p class="error">Cannot read claim evidence. ' + esc(evidence.error) + '</p>';
+      const report = evidence.report;
+      if (!report) return '<p class="hint">No test report for these ' + evidence.count + ' claims.</p>';
+      const revision = (id, project) => project
+        ? '<a target="_blank" rel="noopener" href="https://github.com/' + esc(project) + '/commit/' + id + '" title="' + id + '">' + id.slice(0, 9) + '</a>'
+        : id.slice(0, 9);
+      const state = evidence.stale ? '<b class="warn">Stale evidence. ' + (report.dirty ? 'Uncommitted game changes.' : 'Design inputs changed.') + '</b>'
+        : pend.size ? '<b class="warn">Unsaved design changes. Results hidden.</b>'
+        : report.claims.filter((c) => c.status === "passed").length + ' of ' + evidence.count + ' tracked claims passed. ' +
+          (evidence.count - report.claims.length) + ' planned.';
+      return '<p class="hint evidence">' + state + ' Tested game ' + revision(report.gameCommit, repo) +
+        ' against design ' + revision(report.designCommit, C.repo) + '.</p>';
+    };
+    const claimDetails = (r) => {
+      if (!evidence || evidence.error || r.status !== "Decided") return "";
+      const list = evidence.rows.get(r.code);
+      if (!list) return "";
+      return '<details class="claims"><summary>Claims (' + list.length + ')</summary>' + list.map((c) => {
+        const result = pend.size ? null : c.result;
+        const info = result ? '<div class="outcome ' + result.status + '">' + capital(result.status) +
+          ' &middot; ' + result.level + ' &middot; ' + (result.gate === "pr" ? "PR" : "release") + ' gate</div>' +
+          result.tests.map((t) => '<div class="check">' + capital(t.status) + ' &middot; ' + esc(t.name) + '</div>').join("")
+          : '<div class="hint">' + (pend.size || evidence.stale ? "No matching evidence" : evidence.report ? "Planned" : "No report") + '</div>';
+        return '<div class="claim"><code>' + esc(c.id) + '</code><div>' + esc(c.text) + '</div>' + info + '</div>';
+      }).join("") + '</details>';
+    };
     const fileLink = (f) => (repo ? "<a target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "/blob/HEAD/" + esc(f.split("/").map(encodeURIComponent).join("/")) + "\">" + esc(f) + "</a>" : esc(f));
     const inCode = (r) => {
+      if (evidence) {
+        if (r.status !== "Decided") return "";
+        if (evidence.error) return "Unavailable";
+        const list = evidence.rows.get(r.code);
+        if (!list) return "No claims";
+        if (pend.size || evidence.stale) return pend.size ? "Unsaved" : "Stale";
+        if (!evidence.report) return "No report";
+        const count = list.filter((c) => c.result && c.result.status === "passed").length;
+        const label = list.every((c) => !c.result) ? "Planned" : count + "/" + list.length + " tracked claims passed";
+        const state = list.some((c) => c.result && c.result.status === "failed") ? "failed" : count === list.length ? "passed" : "missing";
+        return '<span class="outcome ' + state + '">' + label + '</span>';
+      }
       if ("codeScore" in r) return esc(r.codeScore === null ? "not checked" : r.codeScore + " / 10") + (r.codeNote ? "<div class=\"hint\">" + decText(r.codeNote) + "</div>" : "") +
         (r.codeFiles.length ? "<div class=\"code-files\">" + r.codeFiles.map(fileLink).join("<br>") + "</div>" : "");
       const issues = r.issues.map((n) => repo
@@ -603,7 +648,7 @@
       const unsaved = pend.has(r.code);
       return "<tr id=\"dec-" + esc(r.code) + "\"" + (unsaved ? " class=\"pending\"" : "") + " data-code=\"" + esc(r.code) + "\" data-status=\"" + esc(r.status) + "\">" +
         "<td class=\"c-code\">" + decLink(r.code) + "</td>" +
-        "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + "</td>" +
+        "<td class=\"c-main\"><b>" + esc(r.title) + "</b>" + (r.description ? "<div class=\"desc\">" + decText(r.description) + "</div>" : "") + claimDetails(r) + "</td>" +
         "<td class=\"c-status\"><button type=\"button\" class=\"chip " + esc(Decisions.statusClass(r.status)) + "\" data-act=\"status\"" + (r.status === "Removed" && !opsOf(p, r.code).length ? " disabled" : "") + ">" + esc(r.status || "no status") + "</button></td>" +
         "<td class=\"c-when\">" + (unsaved ? "<span class=\"unsaved\">unsaved</span>" : esc(r.at) + " <span class=\"hint\">" + esc(r.by) + "</span>") + "</td>" +
         "<td class=\"c-links\">" + links.map((l) => "<div>" + l + "</div>").join("") + "<div data-issues=\"" + esc(r.code) + "\"></div></td>" +
@@ -648,13 +693,14 @@
       data = g.preview;
       all = g.allPreview;
       pend = g.pending;
+      evidence = g.evidence;
       repo = typeof data.codeRepo === "string" ? data.codeRepo : "";
       const shown = mode === "archive" ? Object.assign({}, data, { rows: g.archive.rows, questions: g.archive.questions }) : data;
       const secs = Decisions.sections(shown).map((s) => Object.assign({}, s, { topics: s.topics.filter((tp) => items(tp).length) })).filter((s) => s.topics.length);
       const bad = Decisions.unreadable(shown);
       box.innerHTML = "<div class=\"dec-head\"><h2>" + heading + "</h2>" + counts(asks ? Decisions.questions(data) : Decisions.views(data)) +
         (repo ? "<a class=\"hint\" target=\"_blank\" rel=\"noopener\" href=\"https://github.com/" + esc(repo) + "\">" + esc(repo) + "</a>" : "") +
-        "<span class=\"grow\"></span>" + allButton(".decs") + "</div>" +
+        "<span class=\"grow\"></span>" + allButton(".decs") + "</div>" + evidenceHeader() +
         (bad.length ? fold("u:" + p, "<span class=\"label\">Unreadable items</span><span class=\"count\">" + bad.length + "</span>",
           bad.map((r) => "<div class=\"dec-bad\"><span class=\"hint\">unreadable item</span><pre class=\"mono\">" + esc(JSON.stringify(r)) + "</pre></div>").join(""), true, "dec-area") : "") +
         (secs.length ? secs.map((s) => fold("a:" + p + ":" + s.area,
@@ -1160,8 +1206,9 @@
       const head = await S.gh.head();
       if (head.commit === S.head.commit) return;
       const p = S.path;
-      // A table view: the decisions file and the archive of its game.
-      const sha = (x) => [tableOf(x)].concat(["decisions", "questions", "archive"].includes(kindOf(x)) ? [gameOf(x) + "/archive.json"] : []).map((f) => (S.files.get(f) || {}).sha).join();
+      const sha = (x) => [tableOf(x)].concat(["decisions", "questions", "archive"].includes(kindOf(x))
+        ? ["archive.json", "claims.json", "workbench/values.js", "evidence.json"].map((file) => gameOf(x) + "/" + file) : [])
+        .map((f) => (S.files.get(f) || {}).sha).join();
       const before = p ? sha(p) : null;
       const folder = p && kindOf(p) === "live" ? folderOf(p) : null;
       const shas = () => [...S.files].filter(([x]) => x.startsWith(folder)).map(([x, f]) => x + f.sha).join();
