@@ -58,6 +58,18 @@ const rowLine = (code, extra) => "    " + JSON.stringify(Object.assign({ code, t
 const decisions = (lines) => "{\n  \"codeRepo\": \"\",\n  \"areas\": [],\n  \"rows\": [\n" + lines.join(",\n") + "\n  ]\n}\n";
 const gh = () => new GitHub("t0ken", "o/r", "main");
 
+test("a concurrent claim blocks a replacement on the retry before either file changes", async () => {
+  const original = decisions([rowLine("DEC-00001", { status: "Decided", description: "Doors open." }), rowLine("DEC-00002", { replaces: ["DEC-00001"] })]);
+  const repo = fakeRepo({ "g/decisions.json": original }, (n, state) => {
+    if (n === 0) state.set("g/claims.json", JSON.stringify({ schema: 1, claims: [{ id: "DEC-00001/open", text: "Doors open." }] }));
+  });
+  await assert.rejects(Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00002", to: "Decided" }], "me", AT), /claims.json/);
+  assert.deepEqual(repo.writes, []);
+  assert.equal(repo.files["g/decisions.json"], original);
+  await Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00002", to: "Review", review: "pages/test.md" }], "me", AT);
+  assert.equal(repo.writes.length, 1);
+});
+
 test("a status change reads the newest files and writes one commit; a row that turns final moves to the archive in it", async () => {
   const repo = fakeRepo({ "g/decisions.json": decisions([rowLine("DEC-00001"), rowLine("DEC-00002", { replaces: ["DEC-00001"] })]) });
   const res = await Save.saveOps(gh(), [{ path: "g/decisions.json", code: "DEC-00002", to: "Decided" }], "me", AT);

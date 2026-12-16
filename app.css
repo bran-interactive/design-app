@@ -165,6 +165,14 @@ a.dec-chip, span.dec-chip { padding: 0 6px; border-radius: 4px; font-size: .9em;
 .dec-table tr.que[data-status="Dropped"] .c-main b { text-decoration: line-through; }
 .dec-table tr.que[data-status="Open"] .c-code { box-shadow: inset 2px 0 0 var(--warn); }
 .dec-table .settled { color: #aee8c0; }
+.dec-table .claims { margin-top: 5px; font-size: 13px; }
+.dec-table .claims > summary { cursor: pointer; color: #a7cbff; }
+.dec-table .claim { margin-top: 6px; padding: 8px; background: var(--bg); border-radius: 6px; }
+.dec-table .claim code, .dec-table .check { font-size: 12px; color: var(--muted); }
+.dec-table .outcome { font-weight: 600; margin-top: 4px; }
+.dec-table .passed { color: #aee8c0; }
+.dec-table .failed { color: #ff9d95; }
+.dec-table .missing, .dec-table .skipped, .evidence .warn { color: var(--warn); }
 .dec-table [data-issues]:empty { display: none; }
 .dec-table tr.flash { animation: flash 2s ease-out; }
 @keyframes flash { 0%, 40% { background: #1d3a5c; } 100% { background: transparent; } }

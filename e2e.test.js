@@ -28,6 +28,37 @@ function run(root, args, cwd) {
 const read = (root, game, name) => JSON.parse(fs.readFileSync(path.join(root, game, name || "decisions.json"), "utf8"));
 const BY = ["--by", "agent for tester"];
 
+test("import a verified report, reject stale or dirty imports, and block a status change that orphans claims", () => {
+  const root = repo(), dir = path.join(root, "alpha");
+  const id = "DEC-00001/open", input = path.join(root, "result.json");
+  const claims = JSON.stringify({ schema: 1, claims: [{ id, text: "The door opens." }] });
+  fs.writeFileSync(path.join(dir, "claims.json"), claims);
+  const source = { rows: [{ id: "DEC-00001", title: "Fact DEC-00001", description: "A fact." }], claims: JSON.parse(claims).claims, values: [] };
+  const hash = require("node:crypto").createHash("sha256").update(JSON.stringify(source)).digest("hex");
+  const report = { schema: 1, dirty: false, gameCommit: "1".repeat(40), designCommit: "2".repeat(40), designInputsSha256: hash,
+    claims: [{ id, level: "integration", gate: "pr", status: "skipped", tests: [{ name: "Doors.Open", status: "skipped" }] }] };
+  function save(patch) {
+    fs.writeFileSync(input, JSON.stringify({ ...report, ...patch }));
+    return run(root, ["evidence", "--game", "alpha", "--file", input]);
+  }
+  assert.equal(save({}).code, 0);
+  assert.equal(run(root, ["check"]).code, 0);
+  assert.equal(save({ dirty: true }).code, 1);
+  assert.equal(save({ claims: [report.claims[0], report.claims[0]] }).code, 1);
+  const remove = run(root, ["status", "DEC-00001", "Removed", "--reason", "Retire"].concat(BY));
+  assert.match(remove.err, /claims.json/);
+  assert.equal(read(root, "alpha").rows[0].status, "Decided");
+  assert.equal(fs.existsSync(path.join(dir, "archive.json")), false);
+  fs.appendFileSync(path.join(dir, "decisions.json"), "\n");
+  assert.equal(run(root, ["check"]).err, "");
+  fs.writeFileSync(path.join(dir, "claims.json"), claims.replace("opens", "closes"));
+  assert.match(run(root, ["check"]).err, /stale/);
+  assert.equal(save({}).code, 1);
+  assert.deepEqual(read(root, "alpha", "evidence.json"), report);
+  fs.writeFileSync(path.join(dir, "claims.json"), "invalid");
+  assert.equal(run(root, ["check"]).code, 1);
+});
+
 test("ask, answer, decide, replace: ready follows; check stays clean after each write", () => {
   const root = repo();
   const clean = () => { const c = run(root, ["check"]); assert.equal(c.code, 0, c.out); };
